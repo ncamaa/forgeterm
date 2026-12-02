@@ -1,6 +1,7 @@
 import * as pty from 'node-pty'
 import os from 'node:os'
 import type { SessionContext } from '../shared/types'
+import type { BatonLink } from '../shared/baton'
 
 interface PtySession {
   id: string
@@ -21,6 +22,14 @@ interface PtySession {
   // reports a size when its container changes, so nothing else would correct it.
   cols?: number
   rows?: number
+  // Set on a baton successor: the run and session it continues.
+  batonFrom?: BatonLink
+  // Set when a successor was opened while this session stayed open (forced baton).
+  batonTo?: BatonLink
+  // Epoch ms of the last keystroke written, so auto-baton can tell an untouched session.
+  lastInputAt?: number
+  // Raw recent PTY output (bounded), for `ft read` on non-Claude sessions.
+  scrollback?: string
 }
 
 interface CreateSessionOptions {
@@ -41,6 +50,8 @@ export type ExitListener = (id: string, exitCode: number) => void
 // message per frame instead of one per chunk. Large bursts flush early.
 const DATA_BATCH_MS = 16
 const DATA_BATCH_MAX = 64 * 1024
+// Raw output kept per session for `ft read` (ANSI included, stripped on read).
+const SCROLLBACK_MAX = 256 * 1024
 
 export class PtyManager {
   private sessions = new Map<string, PtySession>()
@@ -108,6 +119,7 @@ export class PtyManager {
     const proc = this.spawnShell(options.cwd, extraEnv)
 
     proc.onData((data) => {
+      this.appendScrollback(id, data)
       this.emitData(id, data)
       this.extraDataListeners.get(id)?.forEach(cb => cb(id, data))
     })
@@ -156,7 +168,28 @@ export class PtyManager {
   }
 
   write(id: string, data: string) {
-    this.sessions.get(id)?.pty?.write(data)
+    const session = this.sessions.get(id)
+    if (!session?.pty) return
+    session.lastInputAt = Date.now()
+    session.pty.write(data)
+  }
+
+  private appendScrollback(id: string, data: string) {
+    const session = this.sessions.get(id)
+    if (!session) return
+    const next = (session.scrollback ?? '') + data
+    // Trim with slack so this is not a slice on every chunk.
+    session.scrollback = next.length > SCROLLBACK_MAX * 1.25 ? next.slice(-SCROLLBACK_MAX) : next
+  }
+
+  /** Recent raw PTY output of a session (ANSI included), or '' if none. */
+  getScrollback(id: string): string {
+    return this.sessions.get(id)?.scrollback ?? ''
+  }
+
+  setBatonFrom(id: string, link: BatonLink | undefined) {
+    const session = this.sessions.get(id)
+    if (session) session.batonFrom = link
   }
 
   getFirstSessionId(): string | null {
@@ -221,6 +254,7 @@ export class PtyManager {
     this.exitCallbacks.set(id, onExit)
 
     proc.onData((data) => {
+      this.appendScrollback(id, data)
       this.emitData(id, data)
       this.extraDataListeners.get(id)?.forEach(cb => cb(id, data))
     })
@@ -270,6 +304,10 @@ export class PtyManager {
       if (!reordered.has(id)) reordered.set(id, session)
     }
     this.sessions = reordered
+  }
+
+  isBatonSuccessor(id: string): boolean {
+    return !!this.sessions.get(id)?.batonFrom
   }
 
   isNameLocked(id: string): boolean {
@@ -326,7 +364,7 @@ export class PtyManager {
     return () => { this.extraExitListeners.get(id)?.delete(listener) }
   }
 
-  getAllSessions(): Array<{ id: string; name: string; command?: string; running: boolean; pid: number | null; info?: SessionContext; conversationId?: string; createdAt: number; nameLocked?: boolean }> {
+  getAllSessions(): Array<{ id: string; name: string; command?: string; running: boolean; pid: number | null; info?: SessionContext; conversationId?: string; createdAt: number; nameLocked?: boolean; batonFrom?: BatonLink }> {
     return Array.from(this.sessions.values()).map(s => ({
       id: s.id,
       name: s.name,
@@ -337,6 +375,7 @@ export class PtyManager {
       conversationId: s.conversationId,
       createdAt: s.createdAt,
       nameLocked: s.nameLocked,
+      batonFrom: s.batonFrom,
     }))
   }
 }

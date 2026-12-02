@@ -2,6 +2,59 @@ import { useEffect, useMemo, useState, useCallback } from 'react'
 import type { DashboardState, DashboardProject, DashboardSession } from '../../shared/types'
 import { SessionSearch } from './SessionSearch'
 import { PeerNameBadge } from './PeerNameBadge'
+import { BATON_HOT_PERCENT, contextLevelColor, formatTokens } from '../../shared/baton'
+
+type SessionAction = 'stop' | 'restart' | 'baton' | 'baton-cancel' | 'baton-force'
+
+/** Mini context ring + %, same colors as the sidebar meter. */
+function ContextCell({ session }: { session: DashboardSession }) {
+  if (session.contextPercent == null) return null
+  const pct = Math.max(0, Math.min(100, session.contextPercent))
+  const r = 5
+  const c = 2 * Math.PI * r
+  const color = contextLevelColor(pct)
+  const title = session.contextTokens && session.contextWindow
+    ? `Context: ${session.contextTokens.toLocaleString()} / ${session.contextWindow.toLocaleString()} tokens (${formatTokens(session.contextTokens)} of ${formatTokens(session.contextWindow)}), ${pct}%`
+    : `Context: ${pct}%`
+  return (
+    <span className="cp-context" title={title} style={{ color }}>
+      <svg width="12" height="12" viewBox="0 0 14 14" aria-hidden="true">
+        <circle cx="7" cy="7" r={r} fill="none" stroke="currentColor" strokeWidth="2.2" opacity="0.2" />
+        {pct > 0 && (
+          <circle cx="7" cy="7" r={r} fill="none" stroke="currentColor" strokeWidth="2.2"
+            strokeDasharray={c} strokeDashoffset={c * (1 - pct / 100)}
+            style={{ transform: 'rotate(-90deg)', transformOrigin: '7px 7px' }} />
+        )}
+      </svg>
+      {pct}%
+    </span>
+  )
+}
+
+/** Baton controls for a Claude session: start, or open/cancel a stalled run. */
+function BatonActions({ session, onAction }: { session: DashboardSession; onAction: (action: SessionAction) => void }) {
+  const baton = session.baton
+  if (baton?.status === 'stalled') {
+    return (<>
+      <button className="cp-icon-btn cp-baton-btn" title="Baton stalled: open the successor anyway" onClick={(e) => { e.stopPropagation(); onAction('baton-force') }}>↪</button>
+      <button className="cp-icon-btn cp-baton-btn" title="Cancel baton" onClick={(e) => { e.stopPropagation(); onAction('baton-cancel') }}>✕</button>
+    </>)
+  }
+  if (baton?.status === 'running') {
+    return <span className="cp-baton-running" title="Baton in progress: waiting for ft close">🏃</span>
+  }
+  if (!session.isClaude || !session.running) return null
+  const working = session.activityStatus === 'working'
+  const hot = (session.contextPercent ?? 0) >= BATON_HOT_PERCENT
+  return (
+    <button
+      className={`cp-icon-btn cp-baton-btn${hot && !working ? ' hot' : ''}`}
+      disabled={working}
+      title={working ? 'Baton is available once Claude finishes this turn' : 'Baton: hand over to a fresh session'}
+      onClick={(e) => { e.stopPropagation(); onAction('baton') }}
+    >🏃</button>
+  )
+}
 
 /**
  * The Control Panel: every project and every live session on one board, so a
@@ -68,7 +121,7 @@ function SessionRow({
   session: DashboardSession
   now: number
   onFocus: (project: DashboardProject, session: DashboardSession) => void
-  onAction: (project: DashboardProject, session: DashboardSession, action: 'stop' | 'restart') => void
+  onAction: (project: DashboardProject, session: DashboardSession, action: SessionAction) => void
 }) {
   const waiting = session.running && session.activityStatus === 'unread'
   const detail = sessionDetail(session)
@@ -97,11 +150,10 @@ function SessionRow({
         {session.statusChangedAt ? elapsed(session.statusChangedAt, now) : ''}
       </span>
       <span className="cp-cell cp-cell-context">
-        {session.contextPercent != null && (
-          <span className={`cp-context${session.contextPercent >= 80 ? ' high' : ''}`}>{session.contextPercent}%</span>
-        )}
+        <ContextCell session={session} />
       </span>
       <span className="cp-cell cp-cell-actions">
+        <BatonActions session={session} onAction={(a) => onAction(project, session, a)} />
         {session.running ? (
           <button
             className="cp-icon-btn"
@@ -145,7 +197,7 @@ function ProjectCard({
   now: number
   onFocusProject: (p: DashboardProject) => void
   onFocusSession: (p: DashboardProject, s: DashboardSession) => void
-  onSessionAction: (p: DashboardProject, s: DashboardSession, action: 'stop' | 'restart') => void
+  onSessionAction: (p: DashboardProject, s: DashboardSession, action: SessionAction) => void
   onNewSession: (p: DashboardProject) => void
   onCloseProject: (p: DashboardProject) => void
 }) {
@@ -222,9 +274,8 @@ function ProjectCard({
                   {s.peerName && <PeerNameBadge name={s.peerName} />}
                   {!s.running && <span className="cp-tag cp-tag-stopped">stopped</span>}
                   <span className="cp-card-session-right">
-                    {s.contextPercent != null && (
-                      <span className={`cp-context${s.contextPercent >= 80 ? ' high' : ''}`}>{s.contextPercent}%</span>
-                    )}
+                    <ContextCell session={s} />
+                    <BatonActions session={s} onAction={(a) => onSessionAction(project, s, a)} />
                     <span
                       className="cp-cell-when"
                       title={s.statusChangedAt ? absoluteTime(s.statusChangedAt) : undefined}
@@ -269,7 +320,7 @@ function ProjectGroup({
   onToggle: (path: string) => void
   onFocusProject: (p: DashboardProject) => void
   onFocusSession: (p: DashboardProject, s: DashboardSession) => void
-  onSessionAction: (p: DashboardProject, s: DashboardSession, action: 'stop' | 'restart') => void
+  onSessionAction: (p: DashboardProject, s: DashboardSession, action: SessionAction) => void
   onNewSession: (p: DashboardProject) => void
   onCloseProject: (p: DashboardProject) => void
 }) {
@@ -418,7 +469,7 @@ export function Dashboard() {
     window.forgeterm.focusSessionInProject(p.path, s.id)
   }, [])
 
-  const sessionAction = useCallback((p: DashboardProject, s: DashboardSession, action: 'stop' | 'restart') => {
+  const sessionAction = useCallback((p: DashboardProject, s: DashboardSession, action: SessionAction) => {
     window.forgeterm.sessionAction(p.path, s.id, action)
   }, [])
 

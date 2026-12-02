@@ -15,6 +15,11 @@ export interface LiveClaudeSession {
   configDir: string
   /** Working directory Claude was started in (picks the transcript's project folder). */
   cwd?: string
+  /** Claude's own `busy` / `idle` flag from the sessions file, when present. */
+  status?: string
+  /** Claude Code version that wrote the file. */
+  version?: string
+  startedAt?: number
 }
 
 function pidAlive(pid: number): boolean {
@@ -30,12 +35,13 @@ function pidAlive(pid: number): boolean {
 export function readLiveClaudeSessions(
   sessionsDirs: string[],
   isAlive: (pid: number) => boolean = pidAlive,
+  onlyFile?: string,
 ): LiveClaudeSession[] {
   const live: LiveClaudeSession[] = []
   for (const dir of sessionsDirs) {
     let files: string[]
     try {
-      files = fs.readdirSync(dir).filter(f => /^\d+\.json$/.test(f))
+      files = onlyFile ? [onlyFile] : fs.readdirSync(dir).filter(f => /^\d+\.json$/.test(f))
     } catch {
       continue
     }
@@ -53,6 +59,9 @@ export function readLiveClaudeSessions(
           updatedAt: Number(data.updatedAt) || 0,
           configDir,
           cwd: typeof data.cwd === 'string' ? data.cwd : undefined,
+          status: typeof data.status === 'string' ? data.status : undefined,
+          version: typeof data.version === 'string' ? data.version : undefined,
+          startedAt: Number(data.startedAt) || undefined,
         })
       } catch { /* partial write or not a session file */ }
     }
@@ -91,4 +100,10 @@ export function liveSessionByAncestry(
     if (kids) stack.push(...kids)
   }
   return newest(found) ?? null
+}
+
+/** Re-read one live session's file now (fresh status), or null if it is gone. */
+export function rereadLiveClaudeSession(hit: LiveClaudeSession): LiveClaudeSession | null {
+  const dir = path.join(hit.configDir, 'sessions')
+  return readLiveClaudeSessions([dir], pidAlive, `${hit.pid}.json`)[0] ?? null
 }

@@ -13,6 +13,10 @@ export interface ClaudeSessionInfo {
   identity: string
   /** Model id of the latest assistant reply, e.g. `claude-opus-5-5`. */
   model?: string
+  /** Context of the latest reply: input + cache read + cache creation tokens. */
+  contextTokens?: number
+  /** Context window the % is measured against (default 1M, ui-prefs override). */
+  contextWindow?: number
 }
 
 export interface ClaudeIdentityBadgeStyle {

@@ -22,6 +22,8 @@ json_string() {
   s="${s//\"/\\\"}"
   s="${s//$'\n'/\\n}"
   s="${s//$'\t'/\\t}"
+  s="${s//$'\r'/\\r}"
+  s="${s//$'\e'/\\u001b}"
   echo "\"$s\""
 }
 
@@ -39,7 +41,26 @@ send_to_socket() {
   fi
 
   local response
-  if command -v nc &>/dev/null; then
+  if [ -n "$SOCKET_WAIT" ] && command -v python3 &>/dev/null; then
+    # Commands the app answers asynchronously (start, send, read, status). BSD nc
+    # hangs up as soon as its stdin ends, before a delayed reply arrives, so read
+    # until the reply's newline instead.
+    response=$(python3 -c '
+import socket, sys
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.settimeout(float(sys.argv[3]))
+s.connect(sys.argv[1])
+s.sendall(sys.argv[2].encode() + b"\n")
+buf = b""
+while not buf.endswith(b"\n"):
+    chunk = s.recv(65536)
+    if not chunk:
+        break
+    buf += chunk
+s.close()
+sys.stdout.write(buf.decode())
+' "$SOCKET_PATH" "$json" "$SOCKET_WAIT" 2>/dev/null)
+  elif command -v nc &>/dev/null; then
     response=$(echo "$json" | nc -U -w 5 "$SOCKET_PATH" 2>/dev/null)
   elif command -v socat &>/dev/null; then
     response=$(echo "$json" | socat - UNIX-CONNECT:"$SOCKET_PATH" 2>/dev/null)
@@ -387,9 +408,10 @@ cmd_open_workspace() {
 }
 
 cmd_start() {
-  local name="" command="" prompt="" project_path="" use_claude=false idle=false
+  local name="" command="" prompt="" project_path="" use_claude=false idle=false json_output=false
   while [ $# -gt 0 ]; do
     case "$1" in
+      --json) json_output=true ;;
       -c|--command) shift; command="$1" ;;
       --claude) use_claude=true ;;
       -p|--prompt) shift; prompt="$1"; use_claude=true ;;
@@ -407,6 +429,10 @@ Options:
   -p, --prompt "text"   Launch Claude with an initial prompt (implies --claude)
       --project <path>  Project to start in (default: current session or cwd)
       --idle            Create the session stopped (don't run the command yet)
+      --json            Print {id, name, projectPath, claude} as JSON
+
+Prints the new session's id, so you can chain:
+  ft wait <project> <id>, ft read <project> <id>, ft send <project> <id> "..."
 
 Examples:
   ft start                                   New shell session
@@ -432,11 +458,20 @@ USAGE
   [ "$use_claude" = true ] && json+=",\"claude\":true"
   [ -n "$prompt" ] && json+=",\"prompt\":$(json_string "$prompt")"
   [ "$idle" = true ] && json+=",\"idle\":true"
-  json+="}"
+  # Ask the app to answer with the new session's id (older apps ignore this).
+  json+=",\"wait\":true}"
 
+  # The app answers once the window has created the session (up to 15s).
   local response
-  response=$(send_to_socket "$json") || exit 1
-  check_response "$response" true && echo "Started session in $project_path" || exit 1
+  response=$(SOCKET_WAIT=20 send_to_socket "$json") || exit 1
+  check_response "$response" true || exit 1
+  if [ "$json_output" = true ]; then
+    echo "$response" | python3 -c "import sys,json;print(json.dumps(json.load(sys.stdin).get('data'),indent=2))"
+    return
+  fi
+  local new_id
+  new_id=$(echo "$response" | json_field id)
+  echo "Started session ${new_id:-(id unknown)} \"$(echo "$response" | json_field name)\" in $project_path"
 }
 
 cmd_list() {
@@ -444,12 +479,12 @@ cmd_list() {
   while [ $# -gt 0 ]; do
     case "$1" in
       --json) json_output=true ;;
-      -h|--help) echo "Usage: ft list [--json] - List recent projects"; exit 0 ;;
+      -h|--help) echo "Usage: ft list [--json] - List recent projects; open ones with their live sessions (id, status, Claude, context %, title)"; exit 0 ;;
     esac
     shift
   done
 
-  local json='{"command":"list"}'
+  local json='{"command":"list","sessions":true}'
   local response
   response=$(send_to_socket "$json") || exit 1
 
@@ -474,8 +509,12 @@ if not projects:
 else:
     for p in projects:
         ws = f' [{p[\"workspace\"]}]' if p.get('workspace') else ''
-        print(f'  {p[\"name\"]}{ws}')
+        print(f'  {p[\"name\"]}{ws}' + ('  (open)' if p.get('open') else ''))
         print(f'    {p[\"path\"]}')
+        for s in p.get('sessions') or []:
+            ctx = f'{s[\"contextPercent\"]}%' if s.get('contextPercent') is not None else '-'
+            kind = 'claude' if s.get('isClaude') else 'shell'
+            print(f'      {s[\"id\"]:<11} {s[\"status\"]:<15} {kind:<6} {ctx:>4}  {s[\"title\"]}')
 "
     else
       echo "$response"
@@ -524,11 +563,12 @@ cmd_session() {
   case "${1:-}" in
     list)
       shift
-      local project_path=""
+      local project_path="" json_output=false
       while [ $# -gt 0 ]; do
         case "$1" in
           --project) shift; project_path="$1" ;;
-          -h|--help) echo "Usage: ft session list [--project <path>]"; exit 0 ;;
+          --json) json_output=true ;;
+          -h|--help) echo "Usage: ft session list [--project <path>] [--json] - Live sessions: id, status, Claude or not, context %, title"; exit 0 ;;
         esac
         shift
       done
@@ -536,7 +576,23 @@ cmd_session() {
       local json="{\"command\":\"session-list\",\"projectPath\":$(json_string "$project_path")}"
       local response
       response=$(send_to_socket "$json") || exit 1
-      check_response "$response" || exit 1
+      if [ "$json_output" = true ]; then
+        check_response "$response" || exit 1
+      else
+        check_response "$response" true || exit 1
+        echo "$response" | python3 -c "
+import sys, json
+rows = json.load(sys.stdin).get('data') or []
+if not rows: print('No sessions.')
+for s in rows:
+    if 'status' not in s:  # project not open: configured sessions only
+        print(f'  {s.get(\"name\")}  {s.get(\"command\") or \"\"}'); continue
+    ctx = f'{s[\"contextPercent\"]}%' if s.get('contextPercent') is not None else '-'
+    kind = 'claude' if s.get('isClaude') else 'shell'
+    extra = '  ' + s['model'] if s.get('model') else ''
+    print(f'  {s[\"id\"]:<11} {s[\"status\"]:<15} {kind:<6} {ctx:>4}  {s[\"title\"]}{extra}')
+"
+      fi
       ;;
     add)
       shift
@@ -895,6 +951,195 @@ USAGE
   esac
 }
 
+# ========== Remote control: send / read / status / wait ==========
+# Drive a session of any open project from anywhere (another session's agent,
+# a script). <project> = path or open project name; <session> = id, title or
+# Claude peer name.
+
+# Prints data.<field> of a JSON response (stdin). Empty when missing.
+json_field() {
+  python3 -c "
+import sys, json
+d = json.load(sys.stdin).get('data') or {}
+v = d.get(sys.argv[1], '')
+print('' if v is None else v)
+" "$1"
+}
+
+target_json() {
+  # $1 verb, $2 project, $3 session
+  echo -n "{\"command\":\"$1\",\"project\":$(json_string "$2"),\"session\":$(json_string "$3"),\"cwd\":$(json_string "$PWD")"
+}
+
+cmd_send() {
+  local project="" session="" text="" have_text=false enter=false force=false
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --enter) enter=true ;;
+      --force) force=true ;;
+      -h|--help)
+        cat <<'USAGE'
+Usage: ft send <project> <session> "text" [--enter] [--force]
+
+Type text into a live session. <project> is a path or the name of an open
+project; <session> is an id (session-3), a title, or a Claude peer name.
+Text "-" reads it from stdin. --enter submits it (Enter is sent separately,
+a beat after the text, so Claude's input box takes it as a submit).
+
+Safety: by default only a live Claude session that is idle or waiting for you
+accepts input. A plain shell, a working Claude or a session mid-baton needs
+--force.
+
+Examples:
+  ft send forgeterm "Review" "Now run the tests" --enter
+  ft send ~/code/app session-2 "y" --enter --force
+  echo "long prompt" | ft send app Claude - --enter
+USAGE
+        exit 0 ;;
+      -*) if [ "$1" = "-" ] && [ -n "$session" ] && [ "$have_text" = false ]; then text=$(cat); have_text=true; else echo "Unknown option: $1" >&2; exit 1; fi ;;
+      *)
+        if [ -z "$project" ]; then project="$1"
+        elif [ -z "$session" ]; then session="$1"
+        elif [ "$have_text" = false ]; then text="$1"; have_text=true
+        else echo "Unexpected argument: $1" >&2; exit 1
+        fi ;;
+    esac
+    shift
+  done
+  if [ -z "$project" ] || [ -z "$session" ]; then echo 'Usage: ft send <project> <session> "text" [--enter] [--force]' >&2; exit 1; fi
+
+  local json
+  json="$(target_json session-send "$project" "$session"),\"text\":$(json_string "$text")"
+  [ "$enter" = true ] && json+=",\"enter\":true"
+  [ "$force" = true ] && json+=",\"force\":true"
+  [ -n "$FORGETERM_SESSION_ID" ] && json+=",\"fromSessionId\":$(json_string "$FORGETERM_SESSION_ID")"
+  [ -n "$FORGETERM_PROJECT_PATH" ] && json+=",\"fromProjectPath\":$(json_string "$FORGETERM_PROJECT_PATH")"
+  json+="}"
+  local response
+  response=$(SOCKET_WAIT=15 send_to_socket "$json") || exit 1
+  check_response "$response" true || exit 1
+  echo "Sent to $(echo "$response" | json_field title) [$(echo "$response" | json_field id)]$([ "$enter" = true ] && echo ' + Enter')"
+}
+
+cmd_read() {
+  local project="" session="" lines="" json_output=false
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -n|--lines) shift; lines="$1" ;;
+      --json) json_output=true ;;
+      -h|--help)
+        cat <<'USAGE'
+Usage: ft read <project> <session> [--lines N] [--json]
+
+Read a session. A Claude session returns its last N turns (default 5) from the
+on-disk transcript: user prompts, assistant text, one line per tool call, plus
+status, context %, model and conversation id. Anything else returns the last N
+lines (default 50) of its output, ANSI stripped.
+USAGE
+        exit 0 ;;
+      -*) echo "Unknown option: $1" >&2; exit 1 ;;
+      *) if [ -z "$project" ]; then project="$1"; elif [ -z "$session" ]; then session="$1"; else echo "Unexpected argument: $1" >&2; exit 1; fi ;;
+    esac
+    shift
+  done
+  if [ -z "$project" ] || [ -z "$session" ]; then echo 'Usage: ft read <project> <session> [--lines N] [--json]' >&2; exit 1; fi
+  local json
+  json="$(target_json session-read "$project" "$session")"
+  [ -n "$lines" ] && json+=",\"lines\":$(json_string "$lines")"
+  json+="}"
+  local response
+  response=$(SOCKET_WAIT=15 send_to_socket "$json") || exit 1
+  check_response "$response" true || exit 1
+  if [ "$json_output" = true ]; then
+    echo "$response" | python3 -c "import sys,json;print(json.dumps(json.load(sys.stdin).get('data'),indent=2,ensure_ascii=False))"
+  else
+    echo "$response" | json_field text
+  fi
+}
+
+cmd_status() {
+  local project="" session="" json_output=false
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --json) json_output=true ;;
+      -h|--help) echo 'Usage: ft status <project> <session> [--json] - One line: status (starting|working|idle|needs-attention|stopped), Claude or not, context %, model'; exit 0 ;;
+      -*) echo "Unknown option: $1" >&2; exit 1 ;;
+      *) if [ -z "$project" ]; then project="$1"; elif [ -z "$session" ]; then session="$1"; fi ;;
+    esac
+    shift
+  done
+  if [ -z "$project" ] || [ -z "$session" ]; then echo 'Usage: ft status <project> <session> [--json]' >&2; exit 1; fi
+  local response
+  response=$(SOCKET_WAIT=15 send_to_socket "$(target_json session-status "$project" "$session")}") || exit 1
+  check_response "$response" true || exit 1
+  if [ "$json_output" = true ]; then
+    echo "$response" | python3 -c "import sys,json;print(json.dumps(json.load(sys.stdin).get('data'),indent=2,ensure_ascii=False))"
+  else
+    echo "$response" | json_field line
+  fi
+}
+
+# "90" / "90s" / "30m" / "2h" -> seconds (empty on bad input).
+duration_seconds() {
+  case "$1" in
+    *h) echo $(( ${1%h} * 3600 )) ;;
+    *m) echo $(( ${1%m} * 60 )) ;;
+    *s) echo "${1%s}" ;;
+    *[!0-9]*|"") echo "" ;;
+    *) echo "$1" ;;
+  esac
+}
+
+cmd_wait() {
+  local project="" session="" timeout="30m" until="any" interval=2
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --timeout) shift; timeout="$1" ;;
+      --until) shift; until="$1" ;;
+      --interval) shift; interval="$1" ;;
+      -h|--help)
+        cat <<'USAGE'
+Usage: ft wait <project> <session> [--timeout 30m] [--until idle|attention|any]
+
+Block until the session stops working: idle (turn done), attention (waiting
+for you), or any of the two (default). Prints the final status line.
+Exit codes: 0 reached, 124 timed out, 3 session stopped, 1 error / gone.
+USAGE
+        exit 0 ;;
+      -*) echo "Unknown option: $1" >&2; exit 1 ;;
+      *) if [ -z "$project" ]; then project="$1"; elif [ -z "$session" ]; then session="$1"; fi ;;
+    esac
+    shift
+  done
+  if [ -z "$project" ] || [ -z "$session" ]; then echo 'Usage: ft wait <project> <session> [--timeout 30m] [--until idle|attention|any]' >&2; exit 1; fi
+  case "$until" in idle|attention|any) ;; *) echo "--until must be idle, attention or any" >&2; exit 1 ;; esac
+  local secs
+  secs=$(duration_seconds "$timeout")
+  if [ -z "$secs" ]; then echo "Bad --timeout: $timeout (use 90, 90s, 30m, 2h)" >&2; exit 1; fi
+  local deadline=$(( $(date +%s) + secs ))
+  local json response status line
+  json="$(target_json session-status "$project" "$session")}"
+  while true; do
+    if response=$(SOCKET_WAIT=15 send_to_socket "$json" 2>/dev/null); then
+      if ! echo "$response" | grep -q '"ok":true'; then
+        check_response "$response" true
+        exit 1
+      fi
+      status=$(echo "$response" | json_field status)
+      line=$(echo "$response" | json_field line)
+      case "$until:$status" in
+        idle:idle|attention:needs-attention|any:idle|any:needs-attention) echo "$line"; exit 0 ;;
+        *:stopped) echo "$line"; exit 3 ;;
+      esac
+    fi
+    if [ "$(date +%s)" -ge "$deadline" ]; then
+      echo "Timed out after $timeout: ${line:-ForgeTerm unreachable}" >&2
+      exit 124
+    fi
+    sleep "$interval"
+  done
+}
+
 # ========== Usage ==========
 
 usage() {
@@ -912,7 +1157,13 @@ Direct commands:
   open [path]             Open a project
   start [name]            Start a new live session (--claude, -p "prompt", -c "cmd")
   open-workspace [path]   Open folder as workspace
-  list [--json]           List recent projects
+  list [--json]           List recent projects (open ones with their live sessions)
+
+Remote control (drive another session or project):
+  send <project> <session> "text" [--enter] [--force]   Type into a session
+  read <project> <session> [--lines N] [--json]         Read its conversation / output
+  wait <project> <session> [--timeout 30m] [--until idle|attention|any]
+  status <project> <session> [--json]                   One-line status
   dashboard               Open the Control Panel (all projects + live sessions)
 
 Command groups:
@@ -939,6 +1190,10 @@ case "${1:-}" in
   activity)  shift; cmd_activity "$@" ;;
   open)      shift; cmd_open "$@" ;;
   start)     shift; cmd_start "$@" ;;
+  send)      shift; cmd_send "$@" ;;
+  read)      shift; cmd_read "$@" ;;
+  wait)      shift; cmd_wait "$@" ;;
+  status)    shift; cmd_status "$@" ;;
   list)      shift; cmd_list "$@" ;;
   dashboard|panel) shift; cmd_dashboard "$@" ;;
   open-workspace) shift; cmd_open_workspace "$@" ;;

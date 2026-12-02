@@ -49,6 +49,14 @@ export interface ForgeTermConfig {
   // Use xterm's WebGL renderer for the on-screen terminal (default true).
   // false keeps every terminal on the DOM renderer and never creates a GPU context.
   gpuRenderer?: boolean
+  // Auto-baton: hand a Claude session over to a fresh one by itself once its
+  // context is >= thresholdPercent (default 60) and it has sat untouched and
+  // not working for idleMinutes (default 60). Off unless enabled is true.
+  autoBaton?: {
+    enabled?: boolean
+    thresholdPercent?: number
+    idleMinutes?: number
+  }
 }
 
 export interface SessionInfo {
@@ -183,6 +191,8 @@ export interface SavedSession {
   // True if the user renamed this session manually; persists the rename lock
   // so a CLI/Claude `ft rename` won't override it after restore.
   nameLocked?: boolean
+  /** Set on a baton successor: the run and session it continues. */
+  batonFrom?: import('./baton').BatonLink
 }
 
 // Resolved Claude launch settings for a project (precedence: project -> workspace -> default).
@@ -211,6 +221,10 @@ export interface HistoricalSession {
   info?: SessionContext
   /** Claude conversation id, when the session ran Claude - enables resume on reopen. */
   conversationId?: string
+  /** Closed by a baton: the run id and the successor it handed over to. */
+  batonTo?: import('./baton').BatonLink
+  /** This session was itself a baton successor of `batonFrom.name`. */
+  batonFrom?: import('./baton').BatonLink
 }
 
 export interface SessionHistoryFilter {
@@ -273,6 +287,12 @@ export interface DashboardSession {
   attentionMessage?: string
   /** True for the session currently focused in its project window. */
   isActive?: boolean
+  /** Live Claude context, read from its transcript. */
+  contextTokens?: number
+  contextWindow?: number
+  /** True while a live Claude runs in the session (Baton applies). */
+  isClaude?: boolean
+  baton?: import('./baton').SessionBatonState
 }
 
 export interface DashboardProject {
@@ -313,6 +333,13 @@ export interface UiPrefs {
    * by hand; picked up within 30s. Example: { "hsp": { "label": "WORK", "color": "#008700" } }
    */
   claudeIdentityBadges?: import('./claudeBadge').ClaudeIdentityBadgeOverrides
+  /**
+   * Context window (tokens) the context % is measured against. Keys, most
+   * specific first: a Claude conversation id, an identity key ("default",
+   * "hsp"), then "default" doubles as the fallback. Unset = 1,000,000.
+   * Example: { "default": 1000000, "codama": 200000 }
+   */
+  claudeContextWindows?: Record<string, number>
 }
 
 export interface ForgeTermNotification {
@@ -364,12 +391,14 @@ export interface PendingSessionStart {
   name: string
   command?: string
   idle?: boolean
+  /** Handed back to main with the new session id, so `ft start` can return it. */
+  token?: string
 }
 
 export interface ForgeTermAPI {
   // `info` re-seeds a restored session's title / summary / activity timeline in main,
   // so the next persist does not write the session back without it.
-  createSession: (name: string, command?: string, idle?: boolean, nameLocked?: boolean, info?: SessionContext) => Promise<string>
+  createSession: (name: string, command?: string, idle?: boolean, nameLocked?: boolean, info?: SessionContext, batonFrom?: import('./baton').BatonLink, startToken?: string) => Promise<string>
   killSession: (id: string) => Promise<void>
   restartSession: (id: string) => Promise<string>
   writeToSession: (id: string, data: string) => void
@@ -423,7 +452,7 @@ export interface ForgeTermAPI {
   setUiPrefs: (patch: Partial<UiPrefs>) => Promise<UiPrefs>
   /** Raise a project window and activate one specific session inside it. */
   focusSessionInProject: (projectPath: string, sessionId: string) => Promise<boolean>
-  sessionAction: (projectPath: string, sessionId: string, action: 'stop' | 'restart') => Promise<boolean>
+  sessionAction: (projectPath: string, sessionId: string, action: 'stop' | 'restart' | 'baton' | 'baton-cancel' | 'baton-force') => Promise<boolean>
   newSessionInProject: (projectPath: string) => Promise<boolean>
   closeProjectWindow: (projectPath: string) => Promise<boolean>
   onDashboardStateChanged: (callback: (state: DashboardState) => void) => () => void
@@ -492,5 +521,16 @@ export interface ForgeTermAPI {
   getClaudeLaunch: () => Promise<ClaudeLaunch>
   closeWindow: () => void
   takePendingStarts: () => Promise<PendingSessionStart[]>
+  /** Type BATON into a Claude session and wait for its `ft close` to open the successor. */
+  startBaton: (sessionId: string) => Promise<{ ok: boolean; error?: string }>
+  cancelBaton: (sessionId: string) => Promise<void>
+  /** Open the successor now from whatever handoff exists (stalled baton). */
+  forceBatonSuccessor: (sessionId: string) => Promise<{ ok: boolean; error?: string }>
+  /** Baton state of a session changed; null clears it. */
+  onBatonUpdated: (callback: (sessionId: string, state: import('./baton').SessionBatonState | null) => void) => () => void
+  /** Main created a session in this window (baton successor); add it to the sidebar. */
+  onSessionAdopted: (callback: (session: { id: string; name: string; command?: string; focus: boolean }) => void) => () => void
   onFlushPendingStarts: (callback: () => void) => () => void
+  /** `ft send` typed into a session of this window; `from` names the sender. */
+  onRemoteInput: (callback: (sessionId: string, from: string) => void) => () => void
 }

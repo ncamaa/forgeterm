@@ -1,4 +1,4 @@
-import { app, BrowserWindow, ipcMain, Menu, Tray, nativeImage, dialog, shell, screen } from 'electron'
+import { app, BrowserWindow, ipcMain, Menu, Tray, nativeImage, dialog, shell, screen, clipboard } from 'electron'
 import { fileURLToPath } from 'node:url'
 import path from 'node:path'
 import fs from 'node:fs'
@@ -6,11 +6,13 @@ import { execSync, execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { PtyManager } from './ptyManager'
 import type { ForgeTermConfig, RecentProject, Workspace, WorkspaceTheme, ImportResult, FavoriteTheme, DetectedEditor, UpdateInfo, SessionTemplate, SessionStatusReport, SavedSession, SavedWindowState, SessionContext, SessionActivityStatus, HistoricalSession, SessionHistoryFilter, DashboardState, DashboardProject, DashboardSession, DashboardWorkspace, TranscriptSearchTarget } from '../shared/types'
-import { parseCliList } from '../shared/claudeCli'
-import { searchTranscripts, conversationTranscriptExists, findLatestConversationId, liveTranscriptPath, latestTranscriptModel } from './claudeTranscript'
-import { readLiveClaudeSessions, liveSessionByConversation, liveSessionByAncestry, type LiveClaudeSession } from './claudePeerNames'
+import { parseCliList, sessionIdentity, claudeIdentities } from '../shared/claudeCli'
+import { searchTranscripts, conversationTranscriptExists, findLatestConversationId, liveTranscriptPath, latestTranscriptStats, resolveTranscriptPath, readTranscriptTurns } from './claudeTranscript'
+import { DEFAULT_CONTEXT_WINDOW, BATON_TIMEOUT_MS, AUTO_BATON_DEFAULT_THRESHOLD, AUTO_BATON_DEFAULT_IDLE_MINUTES, contextPercentOf, nextBatonTitle, batonMessage, type SessionBatonState, type BatonLink } from '../shared/baton'
+import { readLiveClaudeSessions, rereadLiveClaudeSession, liveSessionByConversation, liveSessionByAncestry, type LiveClaudeSession } from './claudePeerNames'
 import { identityKeyFromConfigDir, type ClaudeSessionInfo, type ClaudeIdentityBadgeOverrides } from '../shared/claudeBadge'
 import crypto from 'node:crypto'
+import { Terminal as HeadlessTerminal } from '@xterm/headless'
 import { UpdateManager } from './updater'
 import { NotificationServer, getSocketPath, type CommandHandler } from './notificationServer'
 import { isFinderIntegrationInstalled, installFinderIntegration, uninstallFinderIntegration } from './finderIntegration'
@@ -20,8 +22,16 @@ import { generateWindowTheme, getTerminalTheme, PRESET_THEMES, TERMINAL_THEMES, 
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 
+// Test-only isolation: run a second instance beside the installed app without
+// touching its state. FORGETERM_USER_DATA_DIR moves userData (saved sessions,
+// ui-prefs, history, and the `ft` socket, which lives there); keep it short, a
+// socket path is capped at 104 bytes. FORGETERM_CDP_PORT moves the DevTools port.
+if (process.env.FORGETERM_USER_DATA_DIR) {
+  app.setPath('userData', path.resolve(process.env.FORGETERM_USER_DATA_DIR))
+}
+
 // Enable Chrome DevTools Protocol for external automation (e.g. Playwright)
-app.commandLine.appendSwitch('remote-debugging-port', '9222')
+app.commandLine.appendSwitch('remote-debugging-port', process.env.FORGETERM_CDP_PORT || '9222')
 
 process.env.APP_ROOT = path.join(__dirname, '..')
 
@@ -163,7 +173,16 @@ function buildCliHandlers(): Map<string, CommandHandler> {
 
   handlers.set('list', (p) => {
     const projects = loadRecentProjects()
-    return { ok: true, data: projects }
+    if (p.sessions !== true) return { ok: true, data: projects }
+    // `ft list --json` / `--sessions`: each open project also lists its live sessions.
+    const data = projects.map((pr) => {
+      const win = findWindowForProject(pr.path)
+      const state = win ? windowStates.get(win.id) : undefined
+      if (!win || !state) return { ...pr, open: false }
+      const sessions = state.ptyManager.getAllSessions().map(s => describeCliSession(win, state, s.id)).filter(Boolean)
+      return { ...pr, open: true, sessions }
+    })
+    return { ok: true, data }
   })
 
   handlers.set('rename', (p) => {
@@ -176,7 +195,8 @@ function buildCliHandlers(): Map<string, CommandHandler> {
       const state = windowStates.get(win.id)
       // Respect a manual rename: once the user names a session, CLI/Claude
       // renames are ignored (reported as ok so Claude doesn't retry/error).
-      if (state?.ptyManager.isNameLocked(sessionId)) {
+      // A baton successor keeps its inherited "Title N" name the same way.
+      if (state?.ptyManager.isNameLocked(sessionId) || state?.ptyManager.isBatonSuccessor(sessionId)) {
         return { ok: true }
       }
       state?.ptyManager.rename(sessionId, name)
@@ -198,6 +218,14 @@ function buildCliHandlers(): Map<string, CommandHandler> {
       setTimeout(() => {
         if (win.isDestroyed()) return
         const state = windowStates.get(win.id)
+        // `ft close` is the last step of BATON: open the successor instead of a plain close.
+        const run = state ? batons.get(sessKey(state.projectPath, sessionId)) : undefined
+        if (run) {
+          completeBaton(run, 'close')
+          return
+        }
+        // Like Cmd+W: keep it reopenable, and keep a forced baton's link to its successor.
+        if (state) recordClosedSession(state, sessionId)
         state?.ptyManager.removeSession(sessionId)
         win.webContents.send('session:closed', sessionId)
         schedulePersist(win.id)
@@ -292,6 +320,8 @@ function buildCliHandlers(): Map<string, CommandHandler> {
       const prev = sessionSignals.get(sessionId)
       if (prev) sessionSignals.set(sessionId, { ...prev, attentionMessage: undefined })
     }
+    if (status === 'working') noteTurnSignal(projectPath, sessionId, 'working')
+    else if (status === 'done' || status === 'attention') noteTurnSignal(projectPath, sessionId, 'finished')
     const win = findWindowForProject(projectPath)
     if (win && !win.isDestroyed()) {
       win.webContents.send('session:activity-updated', sessionId, status)
@@ -315,7 +345,7 @@ function buildCliHandlers(): Map<string, CommandHandler> {
   // Unlike `session-add` (which only edits saved config), this spawns a running
   // terminal now. With `claude`/`prompt` it launches the project's resolved
   // Claude CLI, optionally seeded with an initial prompt.
-  handlers.set('start-session', (p) => {
+  handlers.set('start-session', async (p) => {
     const projectPath = p.projectPath as string
     if (!projectPath) return { ok: false, error: 'Missing projectPath' }
     const resolved = path.resolve(projectPath)
@@ -342,8 +372,14 @@ function buildCliHandlers(): Map<string, CommandHandler> {
 
     const existed = !!findWindowForProject(resolved)
     const queue = pendingStarts.get(resolved) ?? []
-    queue.push({ name, command, idle })
+    // The renderer hands the token back when it creates the session, so the
+    // caller gets the new id and can chain `ft wait` / `ft read` / `ft send`.
+    const token = crypto.randomUUID()
+    queue.push({ name, command, idle, token })
     pendingStarts.set(resolved, queue)
+    // Only a CLI that sends `wait` reads a delayed reply; an older one (nc) hangs
+    // up right away, so it still gets the immediate answer.
+    const created = p.wait === true ? waitForStartedSession(token, !!prompt && !idle, 15_000) : null
 
     const win = focusOrCreateWindow(resolved)
     // A pre-existing window already ran its init, so nudge it to drain the queue.
@@ -351,7 +387,53 @@ function buildCliHandlers(): Map<string, CommandHandler> {
     if (existed && win && !win.isDestroyed()) {
       win.webContents.send('cli:flush-pending-starts')
     }
-    return { ok: true, data: { name } }
+    if (!created) return { ok: true, data: { name } }
+    const id = await created
+    return { ok: true, data: { name, id, projectPath: resolved, claude: useClaude } }
+  })
+
+  // `ft send`: type into a live session. Without `force`, only into a Claude
+  // session that is waiting for input (idle or needs-attention).
+  handlers.set('session-send', async (p) => {
+    const target = resolveCliTarget(p)
+    if ('error' in target) return { ok: false, error: target.error }
+    const { win, state, sessionId } = target
+    const text = typeof p.text === 'string' ? p.text : ''
+    const enter = p.enter === true
+    const force = p.force === true
+    if (!text && !enter) return { ok: false, error: 'Nothing to send (give text and/or --enter)' }
+    const session = state.ptyManager.getSession(sessionId)!
+    if (!session.running) return { ok: false, error: `"${session.name}" is stopped` }
+    await ensureClaudeMatched(state, sessionId)
+    const before = describeCliSession(win, state, sessionId)!
+    if (!force) {
+      if (!before.isClaude) return { ok: false, error: `"${session.name}" is not a live Claude session; pass --force to type into it anyway` }
+      if (before.status === 'working') return { ok: false, error: `"${session.name}" is working; run ft wait first or pass --force` }
+      if (before.baton) return { ok: false, error: `"${session.name}" is handing over (baton ${before.baton}); pass --force to type anyway` }
+    }
+    typeIntoSession(win, sessionId, text, enter)
+    if (enter && before.isClaude) expectTurn(state.projectPath, sessionId)
+    const from = senderLabel(p)
+    win.webContents.send('session:remote-input', sessionId, from)
+    return { ok: true, data: { id: sessionId, title: session.name, projectPath: state.projectPath, chars: text.length, enter, from, statusBefore: before.status } }
+  })
+
+  // `ft read`: the conversation (Claude transcript) or the recent output.
+  handlers.set('session-read', async (p) => {
+    const target = resolveCliTarget(p)
+    if ('error' in target) return { ok: false, error: target.error }
+    const n = Number(p.lines)
+    const count = Number.isFinite(n) && n > 0 ? Math.floor(n) : undefined
+    return { ok: true, data: await cliReadSession(target.win, target.state, target.sessionId, count) }
+  })
+
+  // `ft wait` polls this; also handy on its own.
+  handlers.set('session-status', async (p) => {
+    const target = resolveCliTarget(p)
+    if ('error' in target) return { ok: false, error: target.error }
+    await ensureClaudeMatched(target.state, target.sessionId)
+    const summary = describeCliSession(target.win, target.state, target.sessionId)!
+    return { ok: true, data: { ...summary, line: summaryHeader(summary) } }
   })
 
   // --- Project commands ---
@@ -385,7 +467,7 @@ function buildCliHandlers(): Map<string, CommandHandler> {
       const state = windowStates.get(win.id)
       if (state) {
         const sessions = state.ptyManager.getAllSessions()
-        return { ok: true, data: sessions.map(s => ({ id: s.id, name: s.name, command: s.command, running: s.running })) }
+        return { ok: true, data: sessions.map(s => describeCliSession(win, state, s.id)).filter(Boolean) }
       }
     }
     // Fall back to config sessions
@@ -804,6 +886,9 @@ function getDashboardState(): DashboardState {
     const sessions: DashboardSession[] = (openWin?.sessions ?? []).map(s => {
       const ptySession = openWin?.ptyManager.getSession(s.sessionId)
       const signal = sessionSignals.get(s.sessionId)
+      const key = sessKey(projectPath, s.sessionId)
+      const ctx = liveContext.get(key)
+      const run = batons.get(key)
       return {
         id: s.sessionId,
         name: s.sessionName,
@@ -811,7 +896,11 @@ function getDashboardState(): DashboardState {
         // a stopped session is exactly what you want to spot on this board.
         running: ptySession?.running ?? true,
         activityStatus: s.status,
-        contextPercent: ptySession?.info?.contextPercent,
+        contextPercent: ctx?.percent ?? ptySession?.info?.contextPercent,
+        contextTokens: ctx?.tokens,
+        contextWindow: ctx?.window,
+        isClaude: liveClaudeSessions.has(key),
+        baton: run ? batonStateOf(run) : undefined,
         info: ptySession?.info,
         conversationId: ptySession?.conversationId,
         peerName: ptySession?.running ? ptySession.peerName : undefined,
@@ -1351,6 +1440,7 @@ function saveWindowSessionState(state: WindowState) {
     info: s.info,
     order: index,
     nameLocked: s.nameLocked,
+    batonFrom: s.batonFrom,
   }))
 
   const activeSession = sessions.find(s => s.id === state.activeSessionId)
@@ -1442,11 +1532,49 @@ const lastClaudeInfo = new Map<number, string>()
 
 // Identity key from the config dir the process writes its sessions file under,
 // model from the tail of its live transcript (cached by mtime/size).
-function claudeSessionInfo(hit: LiveClaudeSession): ClaudeSessionInfo {
+// Context size comes from the same transcript tail: the newest reply's usage.
+function claudeSessionInfo(hit: LiveClaudeSession, contextWindows: Record<string, number>): ClaudeSessionInfo {
   const identity = identityKeyFromConfigDir(path.basename(hit.configDir))
   const transcript = hit.sessionId ? liveTranscriptPath(hit.configDir, hit.cwd, hit.sessionId) : null
-  const model = transcript ? latestTranscriptModel(transcript) : null
-  return model ? { identity, model } : { identity }
+  const { model, contextTokens } = transcript ? latestTranscriptStats(transcript) : { model: null, contextTokens: null }
+  const info: ClaudeSessionInfo = { identity }
+  if (model) info.model = model
+  if (contextTokens) {
+    info.contextTokens = contextTokens
+    info.contextWindow = contextWindowFor(contextWindows, identity, hit.sessionId)
+  }
+  return info
+}
+
+// --- Live context % per Claude session ---
+
+interface LiveContext { tokens: number; window: number; percent: number }
+// Keyed by sessKey(): session ids are only unique within a window, and each
+// project has one window.
+const liveContext = new Map<string, LiveContext>()
+// Sessions where the last poll found a live Claude process.
+const liveClaudeSessions = new Set<string>()
+// The live Claude process each of those sessions was matched to (for `ft read` / status).
+const liveClaudeHits = new Map<string, LiveClaudeSession>()
+
+function sessKey(projectPath: string, sessionId: string): string {
+  return `${projectPath}\u0000${sessionId}`
+}
+
+// ui-prefs `claudeContextWindows`: conversation id, identity key or "default" -> tokens.
+function loadContextWindows(): Record<string, number> {
+  const raw = loadUiPrefs().claudeContextWindows
+  const out: Record<string, number> = {}
+  if (!raw || typeof raw !== 'object') return out
+  for (const [key, v] of Object.entries(raw)) {
+    const n = Number(v)
+    if (Number.isFinite(n) && n > 0) out[key] = n
+  }
+  return out
+}
+
+function contextWindowFor(windows: Record<string, number>, identity: string, conversationId?: string): number {
+  return (conversationId ? windows[conversationId] : undefined) ?? windows[identity] ?? windows.default ?? DEFAULT_CONTEXT_WINDOW
 }
 
 function loadIdentityBadgeOverrides(): ClaudeIdentityBadgeOverrides {
@@ -1501,6 +1629,8 @@ async function refreshPeerNames() {
 
     let anyChanged = false
     let badges: ClaudeIdentityBadgeOverrides | null = null
+    const contextWindows = loadContextWindows()
+    const currentKeys = new Set<string>()
     for (const { win, state, resolved } of windows) {
       if (win.isDestroyed()) continue
       let changed = false
@@ -1508,7 +1638,25 @@ async function refreshPeerNames() {
       const info: Record<string, ClaudeSessionInfo> = {}
       for (const [id, hit] of resolved) {
         names[id] = hit.name
-        info[id] = claudeSessionInfo(hit)
+        info[id] = claudeSessionInfo(hit, contextWindows)
+      }
+      // Context % for the Control Panel, Baton and auto-baton (main-side copy).
+      for (const s of state.ptyManager.getAllSessions()) {
+        const key = sessKey(state.projectPath, s.id)
+        currentKeys.add(key)
+        const i = info[s.id]
+        if (i) liveClaudeSessions.add(key)
+        else liveClaudeSessions.delete(key)
+        const hit = resolved.get(s.id)
+        if (hit) liveClaudeHits.set(key, hit)
+        else liveClaudeHits.delete(key)
+        if (i?.contextTokens && i.contextWindow) {
+          const prev = liveContext.get(key)
+          if (!prev || prev.tokens !== i.contextTokens || prev.window !== i.contextWindow) {
+            liveContext.set(key, { tokens: i.contextTokens, window: i.contextWindow, percent: contextPercentOf(i.contextTokens, i.contextWindow) })
+            anyChanged = true
+          }
+        }
       }
       for (const s of state.ptyManager.getAllSessions()) {
         const next = names[s.id]
@@ -1529,6 +1677,9 @@ async function refreshPeerNames() {
         win.webContents.send('session:claude-info', info, badges)
       }
     }
+    for (const key of liveContext.keys()) if (!currentKeys.has(key)) liveContext.delete(key)
+    for (const key of liveClaudeSessions) if (!currentKeys.has(key)) liveClaudeSessions.delete(key)
+    for (const key of liveClaudeHits.keys()) if (!currentKeys.has(key)) liveClaudeHits.delete(key)
     if (anyChanged) pushDashboardState()
   } finally {
     refreshingPeerNames = false
@@ -1536,6 +1687,606 @@ async function refreshPeerNames() {
 }
 const peerNameInterval = setInterval(() => { void refreshPeerNames() }, 5_000)
 peerNameInterval.unref?.()
+
+// --- Baton: hand a long Claude session over to a fresh one ---
+//
+// Start: type `BATON` (plus "also write the NEXT PROMPT to <file>") into an idle
+// Claude session. Claude stops its work, commits, writes the handoff, and runs
+// `ft close` last; the `close` handler sees the run and calls completeBaton(),
+// which opens the successor with the same Claude identity, seeded with the
+// NEXT PROMPT, and closes the old session. The prompt comes from, in order:
+// the per-run file, the clipboard (if it changed since the click and starts
+// with NEXT PROMPT), the newest docs/handoffs/ file written since the click.
+
+interface BatonRun {
+  runId: string
+  projectPath: string
+  sessionId: string
+  startedAt: number
+  /** Where Claude is asked to write the exact NEXT PROMPT. */
+  file: string
+  clipboardAtStart: string
+  status: 'running' | 'stalled'
+  auto: boolean
+  timer?: NodeJS.Timeout
+}
+const batons = new Map<string, BatonRun>()
+// FORGETERM_TEST_BATON_TIMEOUT_MS shortens the stall timeout for testing only.
+function batonTimeoutMs(): number {
+  const override = Number(process.env.FORGETERM_TEST_BATON_TIMEOUT_MS)
+  return Number.isFinite(override) && override > 0 ? override : BATON_TIMEOUT_MS
+}
+const BATON_FILE_MAX_AGE_MS = 14 * 24 * 60 * 60 * 1000
+
+function batonDir(): string {
+  const dir = path.join(app.getPath('userData'), 'baton')
+  fs.mkdirSync(dir, { recursive: true })
+  return dir
+}
+
+function pruneBatonFiles(dir: string): void {
+  try {
+    const cutoff = Date.now() - BATON_FILE_MAX_AGE_MS
+    for (const name of fs.readdirSync(dir)) {
+      const file = path.join(dir, name)
+      try { if (fs.statSync(file).mtimeMs < cutoff) fs.unlinkSync(file) } catch { /* gone */ }
+    }
+  } catch { /* dir unreadable */ }
+}
+
+function readClipboard(): string {
+  try { return clipboard.readText() } catch { return '' }
+}
+
+function batonStateOf(run: BatonRun): SessionBatonState {
+  return { status: run.status, startedAt: run.startedAt, ...(run.auto ? { auto: true } : {}) }
+}
+
+function sendBatonState(projectPath: string, sessionId: string, state: SessionBatonState | null): void {
+  const win = findWindowForProject(projectPath)
+  if (win && !win.isDestroyed()) win.webContents.send('session:baton-updated', sessionId, state)
+  pushDashboardState()
+}
+
+// Claude is mid-turn: typing BATON now would interrupt or queue behind it.
+function isSessionWorking(winId: number, sessionId: string): boolean {
+  return windowActivities.get(winId)?.sessions.find(s => s.sessionId === sessionId)?.status === 'working'
+}
+
+function batonNotify(projectPath: string, message: string, sessionId?: string): void {
+  notificationServer.showNotification({ title: 'Baton', message, projectPath, sessionId })
+}
+
+function startBaton(projectPath: string, sessionId: string, auto: boolean): { ok: boolean; error?: string } {
+  const win = findWindowForProject(projectPath)
+  const state = win && !win.isDestroyed() ? windowStates.get(win.id) : undefined
+  if (!win || !state) return { ok: false, error: 'Project window is not open' }
+  const key = sessKey(state.projectPath, sessionId)
+  const session = state.ptyManager.getSession(sessionId)
+  if (!session) return { ok: false, error: 'Session not found' }
+  if (!session.running || !liveClaudeSessions.has(key)) return { ok: false, error: 'No live Claude in this session' }
+  if (batons.has(key)) return { ok: false, error: 'A baton is already in progress' }
+  if (isSessionWorking(win.id, sessionId)) return { ok: false, error: 'Claude is mid-turn; wait for it to finish' }
+
+  const dir = batonDir()
+  pruneBatonFiles(dir)
+  const startedAt = Date.now()
+  const run: BatonRun = {
+    runId: crypto.randomUUID(),
+    projectPath: state.projectPath,
+    sessionId,
+    startedAt,
+    file: path.join(dir, `${sessionId}-${startedAt}.txt`),
+    clipboardAtStart: readClipboard(),
+    status: 'running',
+    auto,
+  }
+  batons.set(key, run)
+  typeIntoSession(win, sessionId, batonMessage(run.file), true, () => batons.get(key) === run)
+  run.timer = setTimeout(() => stallBaton(key), batonTimeoutMs())
+  run.timer.unref?.()
+  sendBatonState(run.projectPath, sessionId, batonStateOf(run))
+  return { ok: true }
+}
+
+function stallBaton(key: string): void {
+  const run = batons.get(key)
+  if (!run) return
+  run.timer = undefined
+  const win = findWindowForProject(run.projectPath)
+  const session = win && !win.isDestroyed() ? windowStates.get(win.id)?.ptyManager.getSession(run.sessionId) : undefined
+  if (!session) {
+    batons.delete(key)
+    return
+  }
+  run.status = 'stalled'
+  sendBatonState(run.projectPath, run.sessionId, batonStateOf(run))
+  batonNotify(run.projectPath, `${session.name}: no ft close 10 minutes after BATON. Open the successor anyway or cancel.`, run.sessionId)
+}
+
+function cancelBaton(projectPath: string, sessionId: string): void {
+  const key = sessKey(projectPath, sessionId)
+  const run = batons.get(key)
+  if (!run) return
+  if (run.timer) clearTimeout(run.timer)
+  batons.delete(key)
+  sendBatonState(projectPath, sessionId, null)
+}
+
+// History entry for a session being closed (Cmd+W, `ft close`).
+function recordClosedSession(state: WindowState, sessionId: string): void {
+  const session = state.ptyManager.getSession(sessionId)
+  if (!session || !state.projectPath) return
+  appendToHistory(state.projectPath, {
+    id: session.id,
+    name: session.name,
+    command: session.command,
+    projectPath: state.projectPath,
+    workspace: getWorkspaceForProject(state.projectPath),
+    createdAt: session.createdAt,
+    endedAt: Date.now(),
+    info: session.info,
+    conversationId: session.conversationId,
+    batonFrom: session.batonFrom,
+    batonTo: session.batonTo,
+  })
+}
+
+function projectLabel(projectPath: string): string {
+  const name = loadConfig(projectPath)?.projectName || path.basename(projectPath)
+  return name.toUpperCase()
+}
+
+// The NEXT PROMPT for the successor, from the most to the least reliable source.
+function resolveBatonPrompt(run: BatonRun): { prompt: string | null; source: 'file' | 'clipboard' | 'handoff' | 'none' } {
+  try {
+    const text = fs.readFileSync(run.file, 'utf-8').trim()
+    if (text) return { prompt: text, source: 'file' }
+  } catch { /* not written */ }
+  const clip = readClipboard()
+  if (clip !== run.clipboardAtStart && /^\s*NEXT PROMPT/i.test(clip)) return { prompt: clip.trim(), source: 'clipboard' }
+  const handoffDir = path.join(run.projectPath, 'docs', 'handoffs')
+  let newest: { name: string; mtimeMs: number } | null = null
+  try {
+    for (const name of fs.readdirSync(handoffDir)) {
+      if (!name.endsWith('.md')) continue
+      try {
+        const st = fs.statSync(path.join(handoffDir, name))
+        // A little slack for coarse mtimes; nothing older than the click counts.
+        if (st.isFile() && st.mtimeMs >= run.startedAt - 5000 && (!newest || st.mtimeMs > newest.mtimeMs)) newest = { name, mtimeMs: st.mtimeMs }
+      } catch { /* vanished */ }
+    }
+  } catch { /* no handoffs dir */ }
+  if (newest) {
+    return {
+      prompt: `NEXT PROMPT ${projectLabel(run.projectPath)}: continue from the handoff in docs/handoffs/${newest.name}. Read it first, then pick up what it says to do next.`,
+      source: 'handoff',
+    }
+  }
+  return { prompt: null, source: 'none' }
+}
+
+// A live session created by main (not the renderer), e.g. a baton successor.
+function spawnWindowSession(win: BrowserWindow, state: WindowState, name: string, command: string): string {
+  return state.ptyManager.createSession({
+    name,
+    command,
+    cwd: state.projectPath,
+    socketPath: getSocketPath(),
+    onData: (sessionId, data) => { if (!win.isDestroyed()) win.webContents.send('session:data', sessionId, data) },
+    onExit: (sessionId, exitCode) => { if (!win.isDestroyed()) win.webContents.send('session:exit', sessionId, exitCode) },
+  })
+}
+
+/**
+ * Open the successor of a baton run. `close`: Claude ran `ft close`, so the old
+ * session is closed too. `forced`: the user gave up waiting; the old session
+ * stays open (it may still be mid-handoff).
+ */
+function completeBaton(run: BatonRun, mode: 'close' | 'forced'): { ok: boolean; error?: string } {
+  const key = sessKey(run.projectPath, run.sessionId)
+  if (run.timer) clearTimeout(run.timer)
+  batons.delete(key)
+  const win = findWindowForProject(run.projectPath)
+  const state = win && !win.isDestroyed() ? windowStates.get(win.id) : undefined
+  const old = state?.ptyManager.getSession(run.sessionId)
+  if (!win || !state || !old) return { ok: false, error: 'Session is gone' }
+
+  const { prompt, source } = resolveBatonPrompt(run)
+  const launch = resolveClaudeLaunch(state.projectPath)
+  // Same identity the old session was started with (claudeCliAlternates).
+  const baseCommand = [sessionIdentity(old.command, launch), ...launch.resumeArgs].join(' ')
+  let command = baseCommand
+  if (prompt) {
+    // Claude's initial-prompt argument is the readiness signal: Claude submits it
+    // itself once its input is up, so nothing races the TUI startup. Read from a
+    // file so quotes and newlines reach Claude unchanged.
+    const promptFile = path.join(batonDir(), `${run.runId}-next-prompt.txt`)
+    fs.writeFileSync(promptFile, prompt, 'utf-8')
+    command = `${baseCommand} "$(cat ${shellSingleQuote(promptFile)})"`
+  }
+  const name = nextBatonTitle(old.name)
+  const link: BatonLink = { runId: run.runId, name: old.name }
+  const newId = spawnWindowSession(win, state, name, command)
+  // Play / restore must not resend the prompt: store the plain command.
+  const created = state.ptyManager.getSession(newId)
+  if (created) created.command = baseCommand
+  state.ptyManager.setBatonFrom(newId, link)
+  const focus = state.activeSessionId === run.sessionId
+  win.webContents.send('session:adopted', { id: newId, name, command: baseCommand, focus })
+  win.webContents.send('session:baton-updated', newId, { status: 'passed', startedAt: Date.now(), fromName: old.name } satisfies SessionBatonState)
+
+  const successorLink: BatonLink = { runId: run.runId, name }
+  if (mode === 'close') {
+    appendToHistory(state.projectPath, {
+      // Unique per run: plain session ids repeat across app restarts.
+      id: `${old.id}-baton-${run.runId.slice(0, 8)}`,
+      name: old.name,
+      command: old.command,
+      projectPath: state.projectPath,
+      workspace: getWorkspaceForProject(state.projectPath),
+      createdAt: old.createdAt,
+      endedAt: Date.now(),
+      info: old.info,
+      conversationId: old.conversationId,
+      batonTo: successorLink,
+      batonFrom: old.batonFrom,
+    })
+    state.ptyManager.removeSession(run.sessionId)
+    liveContext.delete(key)
+    liveClaudeSessions.delete(key)
+    win.webContents.send('session:closed', run.sessionId)
+  } else {
+    // Recorded when the old session is eventually closed.
+    old.batonTo = successorLink
+  }
+  sendBatonState(run.projectPath, run.sessionId, null)
+
+  const via = source === 'file' ? '' : source === 'none' ? ' (no NEXT PROMPT found, started empty)' : ` (prompt from ${source})`
+  batonNotify(run.projectPath, `Baton passed: ${old.name} -> ${name}${via}`, newId)
+  schedulePersist(win.id)
+  pushDashboardState()
+  return { ok: true }
+}
+
+function forceBaton(projectPath: string, sessionId: string): { ok: boolean; error?: string } {
+  const run = batons.get(sessKey(projectPath, sessionId))
+  if (!run) return { ok: false, error: 'No baton in progress' }
+  return completeBaton(run, 'forced')
+}
+
+// Auto-baton (per project, off by default): a Claude session at or over the
+// threshold that nobody typed into and that has not changed status for the idle
+// time gets a baton by itself.
+function checkAutoBaton(): void {
+  const now = Date.now()
+  for (const [winId, state] of windowStates) {
+    if (!state.projectPath) continue
+    const cfg = loadConfig(state.projectPath)?.autoBaton
+    if (!cfg?.enabled) continue
+    const threshold = cfg.thresholdPercent && cfg.thresholdPercent > 0 ? cfg.thresholdPercent : AUTO_BATON_DEFAULT_THRESHOLD
+    const idleMs = (cfg.idleMinutes && cfg.idleMinutes > 0 ? cfg.idleMinutes : AUTO_BATON_DEFAULT_IDLE_MINUTES) * 60_000
+    for (const s of state.ptyManager.getAllSessions()) {
+      const key = sessKey(state.projectPath, s.id)
+      if (!s.running || batons.has(key) || !liveClaudeSessions.has(key)) continue
+      const ctx = liveContext.get(key)
+      if (!ctx || ctx.percent < threshold || isSessionWorking(winId, s.id)) continue
+      const lastInputAt = state.ptyManager.getSession(s.id)?.lastInputAt ?? s.createdAt
+      const lastTouched = Math.max(lastInputAt, sessionSignals.get(s.id)?.changedAt ?? 0)
+      if (now - lastTouched < idleMs) continue
+      startBaton(state.projectPath, s.id, true)
+    }
+  }
+}
+const autoBatonInterval = setInterval(checkAutoBaton, 60_000)
+autoBatonInterval.unref?.()
+
+// --- Remote control from the `ft` CLI: send / read / wait / status ---
+//
+// Lets an agent in one session drive another: `ft start` returns the new id,
+// `ft wait` polls `session-status`, `ft read` returns the conversation (Claude
+// transcript) or the scrollback (anything else), `ft send` types into it.
+
+// `starting`: launched with a Claude command whose process has not shown up yet.
+type CliSessionStatus = 'starting' | 'working' | 'idle' | 'needs-attention' | 'stopped'
+const CLAUDE_START_GRACE_MS = 60_000
+
+interface CliSessionSummary {
+  id: string
+  title: string
+  /** Same as title; kept because `session-list` used to return `name`. */
+  name: string
+  projectPath: string
+  running: boolean
+  status: CliSessionStatus
+  isClaude: boolean
+  active: boolean
+  command?: string
+  contextPercent?: number
+  contextTokens?: number
+  contextWindow?: number
+  model?: string
+  identity?: string
+  conversationId?: string
+  peerName?: string
+  /** Claude's own busy/idle flag from ~/.claude-x/sessions/<pid>.json. */
+  claudeStatus?: string
+  claudePid?: number
+  claudeVersion?: string
+  baton?: SessionBatonState['status']
+  infoTitle?: string
+  /** Seconds since the status last changed, when known. */
+  statusAgeSec?: number
+}
+
+// A turn we know is coming (prompt sent with Enter, or `ft start -p`) but that
+// has not visibly started yet. Without this, `ft wait` right after a send sees
+// the old idle state and returns before Claude even picked the prompt up.
+interface PendingTurn { since: number; sawWorking: boolean }
+const pendingTurns = new Map<string, PendingTurn>()
+const PENDING_TURN_START_MS = 90_000
+
+function expectTurn(projectPath: string, sessionId: string): void {
+  pendingTurns.set(sessKey(projectPath, sessionId), { since: Date.now(), sawWorking: false })
+}
+
+function noteTurnSignal(projectPath: string, sessionId: string, signal: 'working' | 'finished'): void {
+  const key = sessKey(projectPath, sessionId)
+  const pending = pendingTurns.get(key)
+  if (!pending) return
+  if (signal === 'working') pending.sawWorking = true
+  else pendingTurns.delete(key)
+}
+
+// `ft start` requests waiting for the renderer to create their session.
+const startWaiters = new Map<string, { resolve: (id: string | null) => void; prompt: boolean }>()
+
+function waitForStartedSession(token: string, prompt: boolean, timeoutMs: number): Promise<string | null> {
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      startWaiters.delete(token)
+      resolve(null)
+    }, timeoutMs)
+    startWaiters.set(token, {
+      prompt,
+      resolve: (id) => {
+        clearTimeout(timer)
+        resolve(id)
+      },
+    })
+  })
+}
+
+/**
+ * Type into a session's PTY, then Enter on its own a beat later: sent together,
+ * Claude's paste detection can take the Enter as part of the text instead of a
+ * submit. A long text gets a longer beat so the paste lands first.
+ */
+function typeIntoSession(win: BrowserWindow, sessionId: string, text: string, enter: boolean, stillWanted: () => boolean = () => true): void {
+  const state = windowStates.get(win.id)
+  if (!state) return
+  if (text) state.ptyManager.write(sessionId, text)
+  if (!enter) return
+  const delay = text ? 300 + Math.min(1500, Math.floor(text.length / 4)) : 0
+  setTimeout(() => {
+    if (win.isDestroyed() || !stillWanted()) return
+    windowStates.get(win.id)?.ptyManager.write(sessionId, '\r')
+  }, delay)
+}
+
+function openProjectWindows(): Array<{ win: BrowserWindow; state: WindowState }> {
+  const out: Array<{ win: BrowserWindow; state: WindowState }> = []
+  for (const [winId, state] of windowStates) {
+    if (!state.projectPath) continue
+    const win = BrowserWindow.fromId(winId)
+    if (win && !win.isDestroyed()) out.push({ win, state })
+  }
+  return out
+}
+
+function projectDisplayName(projectPath: string): string {
+  return loadConfig(projectPath)?.projectName || path.basename(projectPath)
+}
+
+// Project = an absolute path, a path relative to the caller's cwd, or the name
+// of an open project (config projectName or folder name, case-insensitive).
+function resolveCliProject(input: unknown, cwd: unknown): { win: BrowserWindow; state: WindowState } | { error: string } {
+  const raw = typeof input === 'string' ? input.trim() : ''
+  if (!raw) return { error: 'Missing project (path or name)' }
+  const open = openProjectWindows()
+  const byPath = (p: string) => open.find(o => o.state.projectPath === p)
+  if (path.isAbsolute(raw)) {
+    return byPath(path.resolve(raw)) ?? { error: `Project is not open in ForgeTerm: ${path.resolve(raw)} (ft open it first)` }
+  }
+  const lower = raw.toLowerCase()
+  const named = open.filter(o => projectDisplayName(o.state.projectPath).toLowerCase() === lower || path.basename(o.state.projectPath).toLowerCase() === lower)
+  if (named.length === 1) return named[0]
+  if (named.length > 1) return { error: `Project "${raw}" is ambiguous: ${named.map(o => o.state.projectPath).join(', ')}. Pass the path.` }
+  if (typeof cwd === 'string' && cwd) {
+    const rel = byPath(path.resolve(cwd, raw))
+    if (rel) return rel
+  }
+  const names = open.map(o => projectDisplayName(o.state.projectPath))
+  return { error: `No open project matches "${raw}". Open projects: ${names.join(', ') || '(none)'}` }
+}
+
+// Session = its id (session-3), its title (exact, then unique substring, case-
+// insensitive), or its Claude peer name (forgeterm-96).
+function resolveCliSession(state: WindowState, input: unknown): { sessionId: string } | { error: string } {
+  const raw = typeof input === 'string' ? input.trim() : ''
+  if (!raw) return { error: 'Missing session (id or title)' }
+  const sessions = state.ptyManager.getAllSessions()
+  if (sessions.some(s => s.id === raw)) return { sessionId: raw }
+  const lower = raw.toLowerCase()
+  const describe = (list: typeof sessions) => list.map(s => `${s.id} "${s.name}"`).join(', ')
+  const exact = sessions.filter(s => s.name.trim().toLowerCase() === lower)
+  if (exact.length === 1) return { sessionId: exact[0].id }
+  if (exact.length > 1) return { error: `Session "${raw}" is ambiguous: ${describe(exact)}. Pass the id.` }
+  const peer = sessions.filter(s => state.ptyManager.getSession(s.id)?.peerName?.toLowerCase() === lower)
+  if (peer.length === 1) return { sessionId: peer[0].id }
+  const partial = sessions.filter(s => s.name.toLowerCase().includes(lower))
+  if (partial.length === 1) return { sessionId: partial[0].id }
+  if (partial.length > 1) return { error: `Session "${raw}" is ambiguous: ${describe(partial)}. Pass the id.` }
+  return { error: `No session "${raw}" in ${projectDisplayName(state.projectPath)}. Sessions: ${describe(sessions) || '(none)'}` }
+}
+
+function resolveCliTarget(p: Record<string, unknown>): { win: BrowserWindow; state: WindowState; sessionId: string } | { error: string } {
+  const project = resolveCliProject(p.project ?? p.projectPath, p.cwd)
+  if ('error' in project) return project
+  const session = resolveCliSession(project.state, p.session)
+  if ('error' in session) return session
+  return { ...project, sessionId: session.sessionId }
+}
+
+function describeCliSession(win: BrowserWindow, state: WindowState, sessionId: string): CliSessionSummary | null {
+  const s = state.ptyManager.getSession(sessionId)
+  if (!s) return null
+  const key = sessKey(state.projectPath, sessionId)
+  const hit = s.running ? liveClaudeHits.get(key) : undefined
+  // Re-read Claude's own sessions file: its busy flag is fresher than the 5s poll.
+  const fresh = hit ? rereadLiveClaudeSession(hit) : null
+  const isClaude = !!fresh
+  let status: CliSessionStatus = 'stopped'
+  if (s.running) {
+    const raw = windowActivities.get(win.id)?.sessions.find(x => x.sessionId === sessionId)?.status
+    status = raw === 'working' ? 'working' : raw === 'unread' ? 'needs-attention' : 'idle'
+    if (fresh?.status === 'busy') status = 'working'
+    const pending = pendingTurns.get(key)
+    if (pending) {
+      if (status === 'working') pending.sawWorking = true
+      else if (pending.sawWorking || Date.now() - pending.since > PENDING_TURN_START_MS) pendingTurns.delete(key)
+      else status = 'working'
+    }
+    if (!isClaude && Date.now() - s.createdAt < CLAUDE_START_GRACE_MS) {
+      const first = s.command?.trim().split(/\s+/)[0]
+      if (first && claudeIdentities(resolveClaudeLaunch(state.projectPath)).includes(first)) status = 'starting'
+    }
+  }
+  const ctx = liveContext.get(key)
+  const claude = fresh ? claudeSessionInfo(fresh, loadContextWindows()) : null
+  const changedAt = sessionSignals.get(sessionId)?.changedAt
+  const run = batons.get(key)
+  const summary: CliSessionSummary = {
+    id: s.id,
+    title: s.name,
+    name: s.name,
+    projectPath: state.projectPath,
+    running: s.running,
+    status,
+    isClaude,
+    active: state.activeSessionId === s.id,
+    command: s.command,
+  }
+  // The poller's copy can be up to 5s behind; the fresh transcript read is not.
+  const tokens = claude?.contextTokens ?? ctx?.tokens
+  const window = claude?.contextWindow ?? ctx?.window
+  const percent = tokens && window ? contextPercentOf(tokens, window) : s.info?.contextPercent
+  if (percent != null) summary.contextPercent = percent
+  if (tokens && window) {
+    summary.contextTokens = tokens
+    summary.contextWindow = window
+  }
+  if (claude?.model) summary.model = claude.model
+  if (claude) summary.identity = claude.identity
+  const conversationId = fresh?.sessionId ?? s.conversationId
+  if (conversationId) summary.conversationId = conversationId
+  if (s.running && s.peerName) summary.peerName = s.peerName
+  if (fresh) {
+    if (fresh.status) summary.claudeStatus = fresh.status
+    summary.claudePid = fresh.pid
+    if (fresh.version) summary.claudeVersion = fresh.version
+  }
+  if (run) summary.baton = run.status
+  if (s.info?.title) summary.infoTitle = s.info.title
+  if (changedAt) summary.statusAgeSec = Math.round((Date.now() - changedAt) / 1000)
+  return summary
+}
+
+// The poller matches a new Claude process within 5s; when asked about a running
+// session it has not matched yet, look once now instead of reporting "no Claude".
+async function ensureClaudeMatched(state: WindowState, sessionId: string): Promise<void> {
+  const s = state.ptyManager.getSession(sessionId)
+  if (s?.running && !liveClaudeHits.has(sessKey(state.projectPath, sessionId))) await refreshPeerNames()
+}
+
+function senderLabel(p: Record<string, unknown>): string {
+  const fromProject = typeof p.fromProjectPath === 'string' ? p.fromProjectPath : ''
+  const fromSession = typeof p.fromSessionId === 'string' ? p.fromSessionId : ''
+  if (fromProject && fromSession) {
+    const win = findWindowForProject(fromProject)
+    const name = win ? windowStates.get(win.id)?.ptyManager.getSession(fromSession)?.name : undefined
+    if (name) return name
+  }
+  return typeof p.fromName === 'string' && p.fromName.trim() ? p.fromName.trim() : 'ft CLI'
+}
+
+// Terminal output to plain text by replaying it through a headless xterm at
+// the session's size: cursor moves, overwrites and full-screen redraws come out
+// as the screen showed them. A full-screen app (Claude's TUI) draws on the
+// alternate screen, which is appended as its own block.
+function renderTerminalOutput(raw: string, cols: number, rows: number): Promise<string[]> {
+  const term = new HeadlessTerminal({ cols, rows, scrollback: 5000, allowProposedApi: true })
+  const read = (buf: import('@xterm/headless').IBuffer): string[] => {
+    const lines: string[] = []
+    for (let i = 0; i < buf.length; i++) lines.push(buf.getLine(i)?.translateToString(true) ?? '')
+    while (lines.length && !lines[lines.length - 1].trim()) lines.pop()
+    return lines
+  }
+  return new Promise((resolve) => {
+    term.write(raw, () => {
+      const lines = read(term.buffer.normal)
+      if (term.buffer.active.type === 'alternate') {
+        const screen = read(term.buffer.alternate)
+        if (screen.length) lines.push('', '── current screen (full-screen app) ──', ...screen)
+      }
+      term.dispose()
+      resolve(lines)
+    })
+  })
+}
+
+function summaryHeader(s: CliSessionSummary): string {
+  const bits = [`${s.title} [${s.id}]`, `status=${s.status}`, `claude=${s.isClaude ? 'yes' : 'no'}`]
+  if (s.contextPercent != null) bits.push(`context=${s.contextPercent}%`)
+  if (s.model) bits.push(`model=${s.model}`)
+  if (s.identity) bits.push(`identity=${s.identity}`)
+  if (s.peerName) bits.push(`peer=${s.peerName}`)
+  if (s.conversationId) bits.push(`conversation=${s.conversationId}`)
+  if (s.baton) bits.push(`baton=${s.baton}`)
+  return bits.join('  ')
+}
+
+function formatTurnsText(turns: Awaited<ReturnType<typeof readTranscriptTurns>>): string {
+  const out: string[] = []
+  for (const turn of turns) {
+    const at = turn.at ? ` ${new Date(turn.at).toLocaleTimeString()}` : ''
+    if (turn.prompt) out.push(`── user${at}`, turn.prompt)
+    if (turn.items.length) out.push('── assistant')
+    for (const item of turn.items) out.push(item.kind === 'tool' ? `  ⏺ ${item.text}` : item.text)
+    out.push('')
+  }
+  return out.join('\n').trim()
+}
+
+async function cliReadSession(win: BrowserWindow, state: WindowState, sessionId: string, count: number | undefined): Promise<Record<string, unknown>> {
+  await ensureClaudeMatched(state, sessionId)
+  const summary = describeCliSession(win, state, sessionId)!
+  const s = state.ptyManager.getSession(sessionId)!
+  const key = sessKey(state.projectPath, sessionId)
+  const hit = liveClaudeHits.get(key)
+  let transcriptPath: string | null = null
+  if (s.running && hit?.sessionId) transcriptPath = liveTranscriptPath(hit.configDir, hit.cwd, hit.sessionId)
+  if (!transcriptPath && summary.conversationId) transcriptPath = resolveTranscriptPath(summary.conversationId, state.projectPath)
+  if (transcriptPath) {
+    const turns = await readTranscriptTurns(transcriptPath, count ?? 5)
+    if (turns.length) {
+      return { ...summary, source: 'transcript', transcriptPath, turns, text: `${summaryHeader(summary)}\n\n${formatTurnsText(turns)}` }
+    }
+  }
+  const lines = (await renderTerminalOutput(state.ptyManager.getScrollback(sessionId), s.cols || 120, s.rows || 40)).slice(-(count ?? 50))
+  const note = summary.isClaude ? '\n(no transcript yet: showing the terminal output instead)' : ''
+  return { ...summary, source: 'scrollback', lines, text: `${summaryHeader(summary)}${note}\n\n${lines.join('\n')}` }
+}
 
 // --- Window tiling ---
 
@@ -2382,7 +3133,7 @@ function updateDockBadge() {
 }
 
 function setupIpcHandlers() {
-  ipcMain.handle('session:create', (event, name: string, command?: string, idle?: boolean, nameLocked?: boolean, info?: SessionContext) => {
+  ipcMain.handle('session:create', (event, name: string, command?: string, idle?: boolean, nameLocked?: boolean, info?: SessionContext, batonFrom?: BatonLink, startToken?: string) => {
     const state = getStateForEvent(event)
     if (!state) return null
 
@@ -2416,8 +3167,34 @@ function setupIpcHandlers() {
     if (info) {
       state.ptyManager.setSessionInfo(id, { ...info, timeline: info.timeline?.slice(-SESSION_TIMELINE_CAP) })
     }
+    // A restored baton successor keeps its link to the session it continues.
+    if (batonFrom?.runId) state.ptyManager.setBatonFrom(id, batonFrom)
+    // An `ft start` request is waiting for this id.
+    const waiter = startToken ? startWaiters.get(startToken) : undefined
+    if (waiter) {
+      startWaiters.delete(startToken!)
+      if (waiter.prompt) expectTurn(state.projectPath, id)
+      waiter.resolve(id)
+    }
     schedulePersist(win.id)
     return id
+  })
+
+  ipcMain.handle('baton:start', (event, sessionId: string) => {
+    const state = getStateForEvent(event)
+    if (!state?.projectPath) return { ok: false, error: 'No project' }
+    return startBaton(state.projectPath, sessionId, false)
+  })
+
+  ipcMain.handle('baton:cancel', (event, sessionId: string) => {
+    const state = getStateForEvent(event)
+    if (state?.projectPath) cancelBaton(state.projectPath, sessionId)
+  })
+
+  ipcMain.handle('baton:force', (event, sessionId: string) => {
+    const state = getStateForEvent(event)
+    if (!state?.projectPath) return { ok: false, error: 'No project' }
+    return forceBaton(state.projectPath, sessionId)
   })
 
   ipcMain.handle('session:take-pending-starts', (event) => {
@@ -2621,11 +3398,17 @@ function setupIpcHandlers() {
     return true
   })
 
-  ipcMain.handle('dashboard:session-action', (_event, projectPath: string, sessionId: string, action: 'stop' | 'restart') => {
+  ipcMain.handle('dashboard:session-action', (_event, projectPath: string, sessionId: string, action: 'stop' | 'restart' | 'baton' | 'baton-cancel' | 'baton-force') => {
     const win = findWindowForProject(projectPath)
     if (!win || win.isDestroyed()) return false
     const state = windowStates.get(win.id)
     if (!state) return false
+    if (action === 'baton') return startBaton(state.projectPath, sessionId, false).ok
+    if (action === 'baton-force') return forceBaton(state.projectPath, sessionId).ok
+    if (action === 'baton-cancel') {
+      cancelBaton(state.projectPath, sessionId)
+      return true
+    }
     if (action === 'stop') {
       // onExit fires session:exit, which flips the session to stopped in the
       // project window's store - no extra channel needed.
@@ -3323,7 +4106,10 @@ function setupIpcHandlers() {
     const config = loadConfig(state.projectPath)
     const projectName = config?.projectName || path.basename(state.projectPath)
 
-    for (const s of statuses) trackSessionStatus(s.sessionId, s.status)
+    for (const s of statuses) {
+      trackSessionStatus(s.sessionId, s.status)
+      if (s.status === 'working') noteTurnSignal(state.projectPath, s.sessionId, 'working')
+    }
     windowActivities.set(win.id, { projectName, sessions: statuses })
     updateTrayMenu()
     updateDockBadge()
@@ -3349,20 +4135,8 @@ function setupIpcHandlers() {
     const state = getStateForEvent(event)
     // Save to history before killing, so a closed session can be reopened/resumed.
     if (state?.projectPath) {
-      const session = state.ptyManager.getSession(id)
-      if (session) {
-        appendToHistory(state.projectPath, {
-          id: session.id,
-          name: session.name,
-          command: session.command,
-          projectPath: state.projectPath,
-          workspace: getWorkspaceForProject(state.projectPath),
-          createdAt: session.createdAt,
-          endedAt: Date.now(),
-          info: session.info,
-          conversationId: session.conversationId,
-        })
-      }
+      recordClosedSession(state, id)
+      cancelBaton(state.projectPath, id)
     }
     state?.ptyManager.removeSession(id)
     const win = BrowserWindow.fromWebContents(event.sender)

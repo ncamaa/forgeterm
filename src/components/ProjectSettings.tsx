@@ -1,6 +1,7 @@
 import { useState, useEffect, useCallback, useRef } from 'react'
 import type { ForgeTermConfig, Workspace, SessionTemplate } from '../../shared/types'
 import { parseCliList } from '../../shared/claudeCli'
+import { AUTO_BATON_DEFAULT_THRESHOLD, AUTO_BATON_DEFAULT_IDLE_MINUTES } from '../../shared/baton'
 
 interface SessionConfig {
   name: string
@@ -23,6 +24,9 @@ export function ProjectSettings({ config, accentColor, projectName, onSave, onCa
   const [claudeCliName, setClaudeCliName] = useState('')
   const [claudeCliAlternates, setClaudeCliAlternates] = useState('')
   const [skipPermissions, setSkipPermissions] = useState(true)
+  const [autoBatonEnabled, setAutoBatonEnabled] = useState(false)
+  const [autoBatonThreshold, setAutoBatonThreshold] = useState(String(AUTO_BATON_DEFAULT_THRESHOLD))
+  const [autoBatonIdle, setAutoBatonIdle] = useState(String(AUTO_BATON_DEFAULT_IDLE_MINUTES))
   const [workspaceName, setWorkspaceName] = useState('')
   const [existingWorkspaces, setExistingWorkspaces] = useState<Workspace[]>([])
   const [showWorkspaceSuggestions, setShowWorkspaceSuggestions] = useState(false)
@@ -38,6 +42,9 @@ export function ProjectSettings({ config, accentColor, projectName, onSave, onCa
     setClaudeCliName(config?.claudeCliName ?? '')
     setClaudeCliAlternates((config?.claudeCliAlternates ?? []).join(', '))
     setSkipPermissions(config?.dangerouslySkipPermissions ?? true)
+    setAutoBatonEnabled(config?.autoBaton?.enabled === true)
+    setAutoBatonThreshold(String(config?.autoBaton?.thresholdPercent ?? AUTO_BATON_DEFAULT_THRESHOLD))
+    setAutoBatonIdle(String(config?.autoBaton?.idleMinutes ?? AUTO_BATON_DEFAULT_IDLE_MINUTES))
     const configSessions = config?.sessions || []
     setSessions(
       configSessions.map((s) => ({
@@ -110,6 +117,17 @@ export function ProjectSettings({ config, accentColor, projectName, onSave, onCa
   const handleSave = useCallback(async () => {
     const validSessions = sessions.filter((s) => s.name.trim())
     const alternates = parseCliList(claudeCliAlternates)
+    const threshold = Math.round(Number(autoBatonThreshold))
+    const idle = Math.round(Number(autoBatonIdle))
+    // Off and on defaults = nothing stored, so the file stays clean.
+    const autoBaton: ForgeTermConfig['autoBaton'] = autoBatonEnabled ||
+      (threshold > 0 && threshold !== AUTO_BATON_DEFAULT_THRESHOLD) || (idle > 0 && idle !== AUTO_BATON_DEFAULT_IDLE_MINUTES)
+      ? {
+          enabled: autoBatonEnabled,
+          thresholdPercent: threshold > 0 && threshold <= 100 ? threshold : AUTO_BATON_DEFAULT_THRESHOLD,
+          idleMinutes: idle > 0 ? idle : AUTO_BATON_DEFAULT_IDLE_MINUTES,
+        }
+      : undefined
     const updated: ForgeTermConfig = {
       ...config,
       projectName: customName.trim() || undefined,
@@ -120,6 +138,7 @@ export function ProjectSettings({ config, accentColor, projectName, onSave, onCa
       // Empty list inherits the workspace's alternates, like the CLI name.
       claudeCliAlternates: alternates.length > 0 ? alternates : undefined,
       dangerouslySkipPermissions: skipPermissions,
+      autoBaton,
       sessions: validSessions.map((s) => ({
         name: s.name.trim(),
         command: s.command.trim() || undefined,
@@ -137,7 +156,7 @@ export function ProjectSettings({ config, accentColor, projectName, onSave, onCa
       }
     }
     onSave(updated)
-  }, [config, customName, dragDropBehavior, claudeCliName, claudeCliAlternates, skipPermissions, sessions, workspaceName, onSave])
+  }, [config, customName, dragDropBehavior, claudeCliName, claudeCliAlternates, skipPermissions, autoBatonEnabled, autoBatonThreshold, autoBatonIdle, sessions, workspaceName, onSave])
 
   const filteredWorkspaces = existingWorkspaces.filter(
     (ws) => ws.name.toLowerCase().includes(workspaceName.toLowerCase()) && ws.name !== workspaceName,
@@ -246,6 +265,40 @@ export function ProjectSettings({ config, accentColor, projectName, onSave, onCa
             />
             <span>Skip permissions on resume (<code>--dangerously-skip-permissions</code>)</span>
           </label>
+        </div>
+
+        <div className="form-field">
+          <label>Auto-baton</label>
+          <label className="checkbox-row" style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer' }}>
+            <input
+              type="checkbox"
+              checked={autoBatonEnabled}
+              onChange={(e) => setAutoBatonEnabled(e.target.checked)}
+            />
+            <span>Hand a Claude session over to a fresh one by itself (off by default)</span>
+          </label>
+          <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 6, marginTop: 6, opacity: autoBatonEnabled ? 1 : 0.5, fontSize: 12 }}>
+            <span>when context is at least</span>
+            <input
+              type="number"
+              min={1}
+              max={100}
+              style={{ width: 56 }}
+              value={autoBatonThreshold}
+              disabled={!autoBatonEnabled}
+              onChange={(e) => setAutoBatonThreshold(e.target.value)}
+            />
+            <span>% and it was untouched and not working for</span>
+            <input
+              type="number"
+              min={1}
+              style={{ width: 56 }}
+              value={autoBatonIdle}
+              disabled={!autoBatonEnabled}
+              onChange={(e) => setAutoBatonIdle(e.target.value)}
+            />
+            <span>min</span>
+          </div>
         </div>
 
         <div className="settings-section-title">Startup Sessions</div>

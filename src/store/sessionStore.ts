@@ -1,6 +1,7 @@
 import { create } from 'zustand'
 import type { SessionActivityStatus, SessionActivitySignal, SessionContext } from '../../shared/types'
 import type { ClaudeSessionInfo, ClaudeIdentityBadgeOverrides } from '../../shared/claudeBadge'
+import { contextPercentOf, type SessionBatonState } from '../../shared/baton'
 
 // dataTransfer type set while a sidebar session row is dragged to reorder, so other
 // drop targets (the terminal's file drop) can tell it apart from external drags.
@@ -14,6 +15,12 @@ export interface Session {
   activityStatus: SessionActivityStatus
   info?: SessionContext
   contextPercent?: number
+  // Live context from the Claude transcript (wins over a manual `ft context`).
+  contextTokens?: number
+  contextWindow?: number
+  baton?: SessionBatonState
+  /** Last `ft send` into this session from elsewhere (shown briefly on the row). */
+  remoteInput?: { from: string; at: number }
   conversationId?: string
   // Claude Code peer name (e.g. `forgeterm-96`) while a live Claude runs here.
   peerName?: string
@@ -44,6 +51,8 @@ interface SessionStore {
   identityBadges: ClaudeIdentityBadgeOverrides
   setClaudeInfo: (info: Record<string, ClaudeSessionInfo>, badges: ClaudeIdentityBadgeOverrides) => void
   setContextPercent: (id: string, percent: number) => void
+  setBaton: (id: string, baton: SessionBatonState | null) => void
+  setRemoteInput: (id: string, input: { from: string; at: number } | null) => void
   setActivityStatus: (id: string, status: SessionActivityStatus) => void
   markSessionWorking: (id: string) => void
   applyActivitySignal: (id: string, signal: SessionActivitySignal, viewing: boolean) => void
@@ -115,7 +124,7 @@ export const useSessionStore = create<SessionStore>((set) => ({
   setSessionInfo: (id, info) =>
     set((state) => ({
       sessions: state.sessions.map((s) =>
-        s.id === id ? { ...s, info, contextPercent: info.contextPercent ?? s.contextPercent } : s,
+        s.id === id ? { ...s, info, contextPercent: s.contextTokens != null ? s.contextPercent : (info.contextPercent ?? s.contextPercent) } : s,
       ),
     })),
 
@@ -140,13 +149,20 @@ export const useSessionStore = create<SessionStore>((set) => ({
   // without a live Claude (Claude exited back to the shell) loses it.
   setClaudeInfo: (info, badges) =>
     set((state) => {
-      const same = (a?: ClaudeSessionInfo, b?: ClaudeSessionInfo) => a?.identity === b?.identity && a?.model === b?.model
+      const same = (a?: ClaudeSessionInfo, b?: ClaudeSessionInfo) =>
+        a?.identity === b?.identity && a?.model === b?.model &&
+        a?.contextTokens === b?.contextTokens && a?.contextWindow === b?.contextWindow
       let changed = false
       const sessions = state.sessions.map((s) => {
         const next = info[s.id] ?? (s.running ? undefined : s.claudeInfo)
         if (same(next, s.claudeInfo)) return s
         changed = true
-        return { ...s, claudeInfo: next }
+        // The context meter follows the transcript; a session that loses its live
+        // Claude keeps the last reading until a new one arrives.
+        const ctx = next?.contextTokens && next.contextWindow
+          ? { contextTokens: next.contextTokens, contextWindow: next.contextWindow, contextPercent: contextPercentOf(next.contextTokens, next.contextWindow) }
+          : {}
+        return { ...s, claudeInfo: next, ...ctx }
       })
       const badgesChanged = JSON.stringify(badges) !== JSON.stringify(state.identityBadges)
       if (!changed && !badgesChanged) return state
@@ -156,10 +172,25 @@ export const useSessionStore = create<SessionStore>((set) => ({
       }
     }),
 
+  // Manual `ft context` reports; ignored once the transcript gives a real count.
   setContextPercent: (id, percent) =>
     set((state) => ({
       sessions: state.sessions.map((s) =>
-        s.id === id ? { ...s, contextPercent: percent } : s,
+        s.id === id && s.contextTokens == null ? { ...s, contextPercent: percent } : s,
+      ),
+    })),
+
+  setRemoteInput: (id, input) =>
+    set((state) => ({
+      sessions: state.sessions.map((s) =>
+        s.id === id ? { ...s, remoteInput: input ?? undefined } : s,
+      ),
+    })),
+
+  setBaton: (id, baton) =>
+    set((state) => ({
+      sessions: state.sessions.map((s) =>
+        s.id === id ? { ...s, baton: baton ?? undefined } : s,
       ),
     })),
 

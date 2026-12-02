@@ -2,8 +2,8 @@ import { ipcRenderer, contextBridge } from 'electron'
 import type { ForgeTermAPI, CliStatus, UpdateInfo, RemoteStatus, SessionContext, DashboardState } from '../shared/types'
 
 const api: ForgeTermAPI = {
-  createSession: (name: string, command?: string, idle?: boolean, nameLocked?: boolean, info?: SessionContext) =>
-    ipcRenderer.invoke('session:create', name, command, idle, nameLocked, info),
+  createSession: (name: string, command?: string, idle?: boolean, nameLocked?: boolean, info?: SessionContext, batonFrom?: import('../shared/baton').BatonLink, startToken?: string) =>
+    ipcRenderer.invoke('session:create', name, command, idle, nameLocked, info, batonFrom, startToken),
 
   killSession: (id: string) =>
     ipcRenderer.invoke('session:kill', id),
@@ -178,7 +178,7 @@ const api: ForgeTermAPI = {
   focusSessionInProject: (projectPath: string, sessionId: string) =>
     ipcRenderer.invoke('dashboard:focus-session', projectPath, sessionId),
 
-  sessionAction: (projectPath: string, sessionId: string, action: 'stop' | 'restart') =>
+  sessionAction: (projectPath: string, sessionId: string, action: 'stop' | 'restart' | 'baton' | 'baton-cancel' | 'baton-force') =>
     ipcRenderer.invoke('dashboard:session-action', projectPath, sessionId, action),
 
   newSessionInProject: (projectPath: string) =>
@@ -317,6 +317,33 @@ const api: ForgeTermAPI = {
 
   takePendingStarts: () =>
     ipcRenderer.invoke('session:take-pending-starts'),
+
+  startBaton: (sessionId: string) =>
+    ipcRenderer.invoke('baton:start', sessionId),
+
+  cancelBaton: (sessionId: string) =>
+    ipcRenderer.invoke('baton:cancel', sessionId),
+
+  forceBatonSuccessor: (sessionId: string) =>
+    ipcRenderer.invoke('baton:force', sessionId),
+
+  onBatonUpdated: (callback: (sessionId: string, state: import('../shared/baton').SessionBatonState | null) => void) => {
+    const handler = (_event: Electron.IpcRendererEvent, sessionId: string, state: import('../shared/baton').SessionBatonState | null) => callback(sessionId, state)
+    ipcRenderer.on('session:baton-updated', handler)
+    return () => { ipcRenderer.removeListener('session:baton-updated', handler) }
+  },
+
+  onSessionAdopted: (callback: (session: { id: string; name: string; command?: string; focus: boolean }) => void) => {
+    const handler = (_event: Electron.IpcRendererEvent, session: { id: string; name: string; command?: string; focus: boolean }) => callback(session)
+    ipcRenderer.on('session:adopted', handler)
+    return () => { ipcRenderer.removeListener('session:adopted', handler) }
+  },
+
+  onRemoteInput: (callback: (sessionId: string, from: string) => void) => {
+    const handler = (_event: Electron.IpcRendererEvent, sessionId: string, from: string) => callback(sessionId, from)
+    ipcRenderer.on('session:remote-input', handler)
+    return () => { ipcRenderer.removeListener('session:remote-input', handler) }
+  },
 
   onFlushPendingStarts: (callback: () => void) => {
     const handler = () => callback()

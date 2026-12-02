@@ -43,7 +43,8 @@ function isSocketAlive(socketPath: string): Promise<boolean> {
 }
 
 export type CommandResult = { ok: boolean; data?: unknown; error?: string }
-export type CommandHandler = (payload: Record<string, unknown>) => CommandResult
+// A handler may answer asynchronously (e.g. `start-session` waits for the new id).
+export type CommandHandler = (payload: Record<string, unknown>) => CommandResult | Promise<CommandResult>
 
 export interface NotificationServerOptions {
   handlers: Map<string, CommandHandler>
@@ -143,13 +144,16 @@ export class NotificationServer {
           buffer = lines.pop() || ''
           for (const line of lines) {
             if (!line.trim()) continue
+            let payload: CliCommand | ForgeTermNotification
             try {
-              const payload = JSON.parse(line)
-              const result = this.handleCommand(payload)
-              conn.write(JSON.stringify(result) + '\n')
+              payload = JSON.parse(line)
             } catch {
               conn.write(JSON.stringify({ ok: false, error: 'Invalid JSON' }) + '\n')
+              continue
             }
+            void this.handleCommand(payload).then((result) => {
+              if (!conn.destroyed) conn.write(JSON.stringify(result) + '\n')
+            })
           }
         })
       })
@@ -172,13 +176,13 @@ export class NotificationServer {
     })
   }
 
-  private handleCommand(payload: CliCommand | ForgeTermNotification): CommandResult {
+  private async handleCommand(payload: CliCommand | ForgeTermNotification): Promise<CommandResult> {
     // Command with explicit `command` field
-    if ('command' in payload && typeof payload.command === 'string') {
+    if (payload && typeof payload === 'object' && 'command' in payload && typeof payload.command === 'string') {
       const handler = this.options.handlers.get(payload.command)
       if (handler) {
         try {
-          return handler(payload as Record<string, unknown>)
+          return await handler(payload as Record<string, unknown>)
         } catch (err: unknown) {
           return { ok: false, error: (err as Error).message }
         }
@@ -187,7 +191,7 @@ export class NotificationServer {
     }
 
     // Legacy: treat as notification (backwards compat with old CLI)
-    if ('message' in payload) {
+    if (payload && typeof payload === 'object' && 'message' in payload) {
       this.showNotification(payload as ForgeTermNotification)
       return { ok: true }
     }

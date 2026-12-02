@@ -319,7 +319,9 @@ export function NewSessionModal({
                       >
                         <span className="history-btn-row">
                           <span className="history-btn-main">
-                            <span className="preset-name">{s.name}</span>
+                            <span className="preset-name">{s.batonTo ? `${s.name} -> ${s.batonTo.name}` : s.name}</span>
+                            {s.batonTo && <span className="baton-history-tag" title="Closed by Baton: continued in the session after the arrow">🏃 baton</span>}
+                            {s.batonFrom && !s.batonTo && <span className="baton-history-tag" title={`Baton successor of ${s.batonFrom.name}`}>from {s.batonFrom.name}</span>}
                             {s.conversationId && <span className="project-history-claude-tag">Claude</span>}
                           </span>
                           <span className="history-btn-date">

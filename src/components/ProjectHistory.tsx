@@ -145,11 +145,13 @@ export function ProjectHistory({ projectPath, accentColor, openConversationIds, 
             return (
               <div key={s.id} className="session-search-result project-history-result">
                 <div className="session-search-result-header">
-                  <span className="session-search-result-name">{s.name}</span>
+                  <span className="session-search-result-name">{s.batonTo ? `${s.name} -> ${s.batonTo.name}` : s.name}</span>
                   <span className="session-search-result-date">{formatDate(s.endedAt ?? s.createdAt)}</span>
                 </div>
                 <div className="session-search-result-meta">
                   {s.conversationId && <span className="project-history-claude-tag">Claude</span>}
+                  {s.batonTo && <span className="baton-history-tag" title="Closed by Baton">🏃 baton</span>}
+                  {s.batonFrom && <span className="baton-history-tag" title={`Baton successor of ${s.batonFrom.name}`}>from {s.batonFrom.name}</span>}
                   {s.info?.title && <span className="session-search-result-info">{s.info.title}</span>}
                 </div>
                 {matches && matches.length > 0 && (

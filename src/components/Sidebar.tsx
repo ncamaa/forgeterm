@@ -6,6 +6,7 @@ import { ClaudeSessionBadge } from './ClaudeSessionBadge'
 import { claudeIdentities, identityShortName } from '../../shared/claudeCli'
 import { identityKeyFromCli } from '../../shared/claudeBadge'
 import { identityTint, isLightChrome } from '../themes'
+import { BATON_SHOW_PERCENT, BATON_HOT_PERCENT, contextLevelColor, formatTokens, type SessionBatonState } from '../../shared/baton'
 
 interface MenuState {
   sessionId: string
@@ -123,6 +124,21 @@ export function Sidebar({
     await window.forgeterm.deleteSession(id)
     removeSession(id)
   }, [removeSession])
+
+  // Baton errors (e.g. Claude just started a turn) flash in the row tooltip.
+  const [batonError, setBatonError] = useState<{ id: string; message: string } | null>(null)
+  const runBaton = useCallback(async (id: string, action: 'start' | 'cancel' | 'force') => {
+    setMenu(null)
+    const res = action === 'start'
+      ? await window.forgeterm.startBaton(id)
+      : action === 'force'
+        ? await window.forgeterm.forceBatonSuccessor(id)
+        : (await window.forgeterm.cancelBaton(id), { ok: true })
+    if (!res.ok) {
+      setBatonError({ id, message: res.error ?? 'Baton failed' })
+      setTimeout(() => setBatonError((e) => (e?.id === id ? null : e)), 5000)
+    }
+  }, [])
 
   const handleDuplicate = useCallback((id: string) => {
     const session = sessions.find((s) => s.id === id)
@@ -294,11 +310,14 @@ export function Sidebar({
             ) : (
               <>
                 <ContextCircle
-                  size={compact ? 12 : 14}
+                  size={compact ? 14 : 16}
                   percent={session.contextPercent}
+                  tokens={session.contextTokens}
+                  window={session.contextWindow}
                   running={session.running}
                   accentColor={accentColor}
                   activityStatus={session.activityStatus}
+                  baton={session.baton}
                 />
                 {!compact && (
                   <>
@@ -314,7 +333,11 @@ export function Sidebar({
                           claude = { identity: identityKeyFromCli(cli), stale: true }
                         }
                       }
-                      if (!session.peerName && !claude) {
+                      const remote = session.remoteInput
+                      const remoteBadge = remote && (
+                        <span key={remote.at} className="remote-input-badge" title={`Typed in by ${remote.from} via ft send`}>↪ from {remote.from}</span>
+                      )
+                      if (!session.peerName && !claude && !remote) {
                         return <span className="session-name">{session.name}</span>
                       }
                       return (
@@ -330,6 +353,7 @@ export function Sidebar({
                               />
                             )}
                             {session.peerName && <PeerNameBadge name={session.peerName} />}
+                            {remoteBadge}
                           </span>
                         </span>
                       )
@@ -348,6 +372,42 @@ export function Sidebar({
                         <rect x="6.5" y="7" width="3" height="7" rx="1" />
                       </svg>
                     </button>
+                    {(() => {
+                      const live = !!session.claudeInfo && session.running
+                      const baton = session.baton
+                      if (baton?.status === 'stalled') {
+                        return (
+                          <span className="baton-stalled-actions" onClick={(e) => e.stopPropagation()}>
+                            <button
+                              className="baton-btn"
+                              title="Open successor anyway (uses the handoff file, the clipboard or the newest docs/handoffs file)"
+                              aria-label="Open successor anyway"
+                              onClick={() => runBaton(session.id, 'force')}
+                            >↪</button>
+                            <button
+                              className="baton-btn"
+                              title="Cancel baton"
+                              aria-label="Cancel baton"
+                              onClick={() => runBaton(session.id, 'cancel')}
+                            >✕</button>
+                          </span>
+                        )
+                      }
+                      const pct = session.contextPercent ?? 0
+                      if (!live || baton || pct < BATON_SHOW_PERCENT) return null
+                      const working = session.activityStatus === 'working'
+                      const err = batonError?.id === session.id ? batonError.message : null
+                      return (
+                        <button
+                          className={`baton-btn baton-btn-run${pct >= BATON_HOT_PERCENT && !working ? ' hot' : ''}`}
+                          disabled={working}
+                          onClick={(e) => { e.stopPropagation(); runBaton(session.id, 'start') }}
+                          title={err ?? (working
+                            ? 'Baton is available once Claude finishes this turn'
+                            : `Baton: hand over to a fresh session (context ${pct}%)`)}
+                        >🏃</button>
+                      )
+                    })()}
                     <div className="session-controls">
                       {session.running ? (
                         <button
@@ -582,6 +642,37 @@ export function Sidebar({
             <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"><rect x="5.5" y="2" width="8.5" height="8.5" rx="1.5" /><path d="M2 5.5v7a1.5 1.5 0 0 0 1.5 1.5h7" /></svg>
             Duplicate
           </div>
+          {(() => {
+            const s = sessions.find((x) => x.id === menu.sessionId)
+            if (!s) return null
+            const isClaude = !!s.claudeInfo || /^claude(-\S+)?(\s|$)/.test(s.command?.trim() ?? '')
+            if (!isClaude) return null
+            if (s.baton?.status === 'running' || s.baton?.status === 'stalled') {
+              return (<>
+                <div className="context-menu-item" onClick={() => runBaton(s.id, 'force')}>
+                  <span className="context-menu-emoji">↪</span>
+                  Open successor anyway
+                </div>
+                <div className="context-menu-item" onClick={() => runBaton(s.id, 'cancel')}>
+                  <span className="context-menu-emoji">✕</span>
+                  Cancel baton
+                </div>
+              </>)
+            }
+            const live = !!s.claudeInfo && s.running
+            const working = s.activityStatus === 'working'
+            const reason = !live ? 'No live Claude in this session' : working ? 'Claude is mid-turn; Baton is available once it finishes' : null
+            return (
+              <div
+                className={`context-menu-item${reason ? ' disabled' : ''}`}
+                title={reason ?? 'Type BATON: Claude writes a handoff, then ForgeTerm opens a fresh session with the NEXT PROMPT'}
+                onClick={() => { if (!reason) runBaton(s.id, 'start') }}
+              >
+                <span className="context-menu-emoji">🏃</span>
+                Baton{s.contextPercent != null ? ` (${s.contextPercent}%)` : ''}
+              </div>
+            )
+          })()}
           <div className="context-menu-item" onClick={() => startRename(menu.sessionId)}>
             <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"><path d="M11.5 1.5l3 3L5 14H2v-3L11.5 1.5z" /></svg>
             Rename
@@ -620,72 +711,88 @@ export function Sidebar({
   )
 }
 
-function ContextCircle({ size, percent, running, accentColor, activityStatus }: {
+function ContextCircle({ size, percent, tokens, window: contextWindow, running, accentColor, activityStatus, baton }: {
   size: number
   percent?: number
+  tokens?: number
+  window?: number
   running: boolean
   accentColor: string
   activityStatus: 'idle' | 'working' | 'unread'
+  baton?: SessionBatonState
 }) {
-  const hasContext = percent != null && percent > 0
-  const r = 7 // ring radius within 20x20 viewbox
-  const circumference = 2 * Math.PI * r
-  const offset = hasContext ? circumference * (1 - percent / 100) : circumference
+  // A baton replaces the meter with its state: running, stalled, or just passed.
+  if (baton) {
+    const glyph = baton.status === 'running' ? '🏃' : baton.status === 'stalled' ? '⚠️' : '✅'
+    const title = baton.status === 'running'
+      ? `Baton in progress${baton.auto ? ' (auto)' : ''}: waiting for Claude to write the handoff and run ft close`
+      : baton.status === 'stalled'
+        ? 'Baton stalled: no ft close after 10 minutes'
+        : `Baton passed${baton.fromName ? ` from ${baton.fromName}` : ''}`
+    return (
+      <span
+        className={`baton-glyph baton-glyph-${baton.status}`}
+        style={{ width: size, height: size, fontSize: size - 3 }}
+        title={title}
+      >{glyph}</span>
+    )
+  }
 
-  // Determine colors
+  const hasContext = percent != null && percent > 0
+  const pct = hasContext ? Math.min(100, percent) : 0
+  // Fill ring inside, activity ring outside, status dot in the middle.
+  const r = 6
+  const circumference = 2 * Math.PI * r
+  const outerR = 8.8
+  const outerC = 2 * Math.PI * outerR
+
   const isWorking = activityStatus === 'working'
   const isUnread = activityStatus === 'unread'
   const dotColor = isWorking ? '#4ade80' : isUnread ? '#f87171' : accentColor
-  const contextColor = hasContext && percent > 80 ? '#f87171' : hasContext && percent > 60 ? '#fbbf24' : accentColor
-  const ringColor = isWorking ? '#4ade80' : isUnread ? '#f87171' : contextColor
+  const fillColor = contextLevelColor(pct)
 
   const className = `context-circle${isWorking ? ' activity-working' : isUnread ? ' activity-unread' : ''}`
+  const state = isWorking ? 'Claude is working' : isUnread ? 'Waiting for you' : running ? 'Idle' : 'Stopped'
+  const title = hasContext
+    ? `Context: ${tokens ? `${tokens.toLocaleString()} / ${(contextWindow ?? 0).toLocaleString()} tokens (${formatTokens(tokens)} of ${formatTokens(contextWindow ?? 0)}), ` : ''}${pct}%\n${state}`
+    : state
 
   return (
     <svg width={size} height={size} viewBox="0 0 20 20" className={className} style={{ flexShrink: 0 }}>
-      {/* Background ring (always visible when there's context data) */}
+      <title>{title}</title>
+      {/* Track: always drawn so the meter reads as a meter even at 0% */}
+      <circle cx="10" cy="10" r={r} fill="none" stroke="currentColor" strokeWidth="2.4" opacity="0.14" />
+      {/* Context fill, 0-100%, clockwise from 12 o'clock */}
       {hasContext && (
         <circle
           cx="10" cy="10" r={r}
           fill="none"
-          stroke={ringColor}
-          strokeWidth="2.5"
-          opacity="0.15"
-        />
-      )}
-      {/* Foreground arc (context usage) - hidden while the working spinner shows */}
-      {hasContext && !isWorking && (
-        <circle
-          cx="10" cy="10" r={r}
-          fill="none"
-          stroke={ringColor}
-          strokeWidth="2.5"
+          stroke={fillColor}
+          strokeWidth="2.4"
           strokeDasharray={circumference}
-          strokeDashoffset={offset}
-          strokeLinecap="round"
-          opacity="0.85"
-          style={{ transform: 'rotate(-90deg)', transformOrigin: '50% 50%', transition: 'stroke-dashoffset 0.6s ease' }}
+          strokeDashoffset={circumference * (1 - pct / 100)}
+          strokeLinecap={pct >= 100 ? 'butt' : 'round'}
+          style={{ transform: 'rotate(-90deg)', transformOrigin: '10px 10px', transition: 'stroke-dashoffset 0.6s ease, stroke 0.6s ease' }}
         />
       )}
-      {/* Indeterminate loading spinner while Claude is working */}
+      {/* Working: a segment spinning on the outer ring, so the fill stays readable */}
       {isWorking && (
         <circle
           className="context-spinner"
-          cx="10" cy="10" r={r}
+          cx="10" cy="10" r={outerR}
           fill="none"
           stroke="#4ade80"
-          strokeWidth="2.5"
-          strokeDasharray={`${circumference * 0.25} ${circumference * 0.75}`}
+          strokeWidth="1.4"
+          strokeDasharray={`${outerC * 0.28} ${outerC * 0.72}`}
           strokeLinecap="round"
         />
       )}
-      {/* Center dot */}
+      {/* Center dot: run state + activity */}
       {running ? (
-        <circle cx="10" cy="10" r={hasContext ? 3 : 3.5} fill={dotColor} />
+        <circle cx="10" cy="10" r="2.4" fill={dotColor} />
       ) : (
-        <circle cx="10" cy="10" r={hasContext ? 3 : 3.5} fill="none" stroke={dotColor} strokeWidth="1.5" opacity="0.4" />
+        <circle cx="10" cy="10" r="2.2" fill="none" stroke={dotColor} strokeWidth="1.2" opacity="0.5" />
       )}
     </svg>
   )
 }
-

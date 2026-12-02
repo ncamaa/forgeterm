@@ -169,24 +169,36 @@ export function liveTranscriptPath(configDir: string, cwd: string | undefined, c
   return found
 }
 
-const modelCache = new Map<string, { mtimeMs: number; size: number; model: string | null }>()
+// Per transcript: the newest assistant model and context size, refreshed only when
+// the file's mtime/size change (only the appended bytes are read then).
+interface TailStats { model: string | null; contextTokens: number | null }
+const statsCache = new Map<string, { mtimeMs: number; size: number } & TailStats>()
 const TAIL_SPANS = [64 * 1024, 512 * 1024, 4 * 1024 * 1024]
 
-function lineModel(line: string): string | null {
+// Context the reply was generated with: everything sent as input, cached or not.
+function usageTokens(usage: any): number | null {
+  if (!usage || typeof usage !== 'object') return null
+  const n = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : 0)
+  const total = n(usage.input_tokens) + n(usage.cache_read_input_tokens) + n(usage.cache_creation_input_tokens)
+  return total > 0 ? total : null
+}
+
+function lineStats(line: string): TailStats | null {
   if (!line.includes('"assistant"') || !line.includes('"model"')) return null
   try {
     const entry = JSON.parse(line)
     if (entry?.type !== 'assistant' || entry.isSidechain) return null
     const model = entry.message?.model
     // `<synthetic>` marks Claude Code's own placeholder replies (errors, interrupts).
-    return typeof model === 'string' && model && !model.startsWith('<') ? model : null
+    if (typeof model !== 'string' || !model || model.startsWith('<')) return null
+    return { model, contextTokens: usageTokens(entry.message?.usage) }
   } catch {
     return null
   }
 }
 
-// Newest assistant model in bytes [from, size), reading backwards in growing spans.
-function tailModel(file: string, size: number, from: number): string | null {
+// Newest assistant stats in bytes [from, size), reading backwards in growing spans.
+function tailStats(file: string, size: number, from: number): TailStats | null {
   let fd: number
   try { fd = fs.openSync(file, 'r') } catch { return null }
   try {
@@ -199,8 +211,8 @@ function tailModel(file: string, size: number, from: number): string | null {
       const lines = buf.toString('utf-8').split('\n')
       if (start > from) lines.shift() // cut mid-line; at `from` a line starts (Claude appends whole lines)
       for (let i = lines.length - 1; i >= 0; i--) {
-        const model = lineModel(lines[i])
-        if (model) return model
+        const stats = lineStats(lines[i])
+        if (stats) return stats
       }
       if (start === from) return null
     }
@@ -210,18 +222,28 @@ function tailModel(file: string, size: number, from: number): string | null {
   }
 }
 
+/**
+ * Model id and context size (input + cache read + cache creation tokens) of the
+ * newest assistant reply in a transcript. Cheap to poll: a stat per call.
+ */
+export function latestTranscriptStats(file: string): TailStats {
+  let st: fs.Stats
+  try { st = fs.statSync(file) } catch { return { model: null, contextTokens: null } }
+  const prev = statsCache.get(file)
+  if (prev && prev.mtimeMs === st.mtimeMs && prev.size === st.size) return prev
+  // Appended since last time: only the new bytes can hold a newer reply.
+  const grown = prev && st.size > prev.size
+  const found = tailStats(file, st.size, grown ? prev.size : 0)
+  const next = found ?? (grown ? { model: prev.model, contextTokens: prev.contextTokens } : { model: null, contextTokens: null })
+  if (statsCache.size > 200) statsCache.clear()
+  const entry = { mtimeMs: st.mtimeMs, size: st.size, ...next }
+  statsCache.set(file, entry)
+  return entry
+}
+
 /** Model id of the newest assistant reply in a transcript, e.g. `claude-opus-5-5`. */
 export function latestTranscriptModel(file: string): string | null {
-  let st: fs.Stats
-  try { st = fs.statSync(file) } catch { return null }
-  const prev = modelCache.get(file)
-  if (prev && prev.mtimeMs === st.mtimeMs && prev.size === st.size) return prev.model
-  // Appended since last time: only the new bytes can hold a newer model.
-  const grown = prev && st.size > prev.size
-  const model = tailModel(file, st.size, grown ? prev.size : 0) ?? (grown ? prev.model : null)
-  if (modelCache.size > 200) modelCache.clear()
-  modelCache.set(file, { mtimeMs: st.mtimeMs, size: st.size, model })
-  return model
+  return latestTranscriptStats(file).model
 }
 
 function collapse(text: string): string {
@@ -443,4 +465,88 @@ export async function searchTranscripts(
     if (matches.length) results.push({ id: target.id, matches })
   }
   return results
+}
+
+// --- Reading a conversation back (`ft read`) ---
+
+export interface TranscriptTurn {
+  /** The user prompt that opened the turn (system reminders stripped). */
+  prompt: string
+  /** Epoch ms of the prompt, if the entry had a timestamp. */
+  at?: number
+  /** Assistant output in order: prose, and one line per tool call. */
+  items: Array<{ kind: 'text' | 'tool'; text: string }>
+}
+
+const READ_TAIL_BYTES = 8 * 1024 * 1024
+const TOOL_LINE_MAX = 200
+
+function clip(text: string, max: number): string {
+  return text.length > max ? `${text.slice(0, max - 1)}…` : text
+}
+
+function promptText(content: unknown): string | null {
+  let raw: string
+  if (typeof content === 'string') raw = content
+  else if (Array.isArray(content)) {
+    // A user entry made only of tool results is the tail of a tool call, not a prompt.
+    const texts = content.filter((b: any) => b?.type === 'text').map((b: any) => String(b.text ?? ''))
+    if (texts.length === 0) return null
+    raw = texts.join('\n')
+  } else return null
+  const text = raw.replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, '').trim()
+  return text || null
+}
+
+/**
+ * The last `maxTurns` turns of a transcript (reads at most its last 8 MB).
+ * Thinking and tool results are left out; each tool call is one line.
+ */
+export async function readTranscriptTurns(file: string, maxTurns: number): Promise<TranscriptTurn[]> {
+  let raw: string
+  try {
+    const st = await fs.promises.stat(file)
+    const start = Math.max(0, st.size - READ_TAIL_BYTES)
+    const fh = await fs.promises.open(file, 'r')
+    try {
+      const buf = Buffer.alloc(st.size - start)
+      await fh.read(buf, 0, buf.length, start)
+      raw = buf.toString('utf-8')
+    } finally {
+      await fh.close()
+    }
+    if (start > 0) raw = raw.slice(raw.indexOf('\n') + 1)
+  } catch {
+    return []
+  }
+  const turns: TranscriptTurn[] = []
+  let current: TranscriptTurn | null = null
+  for (const line of raw.split('\n')) {
+    if (!line) continue
+    let entry: any
+    try { entry = JSON.parse(line) } catch { continue }
+    if (!entry || entry.isSidechain || entry.isMeta) continue
+    const message = entry.message
+    if (!message) continue
+    if (entry.type === 'user') {
+      const prompt = promptText(message.content)
+      if (prompt === null) continue
+      current = { prompt, at: entry.timestamp ? Date.parse(entry.timestamp) || undefined : undefined, items: [] }
+      turns.push(current)
+      continue
+    }
+    if (entry.type !== 'assistant' || !Array.isArray(message.content)) continue
+    if (!current) {
+      current = { prompt: '', items: [] }
+      turns.push(current)
+    }
+    for (const block of message.content) {
+      if (block?.type === 'text' && typeof block.text === 'string' && block.text.trim()) {
+        current.items.push({ kind: 'text', text: block.text.trim() })
+      } else if (block?.type === 'tool_use') {
+        current.items.push({ kind: 'tool', text: clip(collapse(`${block.name ?? 'tool'}: ${describeToolInput(block.input)}`), TOOL_LINE_MAX) })
+      }
+    }
+  }
+  return turns.slice(-Math.max(1, maxTurns))
 }

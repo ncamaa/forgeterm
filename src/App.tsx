@@ -18,8 +18,12 @@ import { useSessionStore } from './store/sessionStore'
 import type { ForgeTermConfig, CliStatus, ClaudeLaunch, HistoricalSession } from '../shared/types'
 import type { WindowTheme } from './themes'
 import { launchFor, sessionIdentity } from '../shared/claudeCli'
+import { BATON_PASSED_BADGE_MS } from '../shared/baton'
 import { generateWindowTheme, adjustAccentBrightness, getTerminalTheme, titlebarGradient, accentGlow } from './themes'
 import './App.css'
+
+// How long a row shows "↪ from <sender>" after an `ft send` (it fades out at the end).
+const REMOTE_INPUT_BADGE_MS = 60_000
 
 type SidebarMode = 'full' | 'compact' | 'hidden'
 
@@ -108,7 +112,7 @@ function App() {
   const consumePendingStarts = useCallback(async () => {
     const pending = await window.forgeterm.takePendingStarts()
     for (const req of pending) {
-      const id = await window.forgeterm.createSession(req.name, req.command, req.idle)
+      const id = await window.forgeterm.createSession(req.name, req.command, req.idle, undefined, undefined, undefined, req.token)
       if (id) {
         addSession({ id, name: req.name, command: req.command, running: !req.idle })
         setActive(id)
@@ -161,7 +165,7 @@ function App() {
               idle = true
             }
 
-            const id = await window.forgeterm.createSession(s.name, command, idle, s.nameLocked, s.info)
+            const id = await window.forgeterm.createSession(s.name, command, idle, s.nameLocked, s.info, s.batonFrom)
             return id ? { id, name: s.name, command: s.command, running: !idle, info: s.info, conversationId: s.claudeSessionId } : null
           })
         )
@@ -275,7 +279,33 @@ function App() {
       const viewing = st.activeSessionId === sessionId && document.hasFocus()
       st.applyActivitySignal(sessionId, signal, viewing)
     })
-    return () => { unsubRename(); unsubClosed(); unsubInfo(); unsubContext(); unsubConversation(); unsubPeerNames(); unsubClaudeInfo(); unsubActivity() }
+    const unsubBaton = window.forgeterm.onBatonUpdated((sessionId, baton) => {
+      useSessionStore.getState().setBaton(sessionId, baton)
+      // The successor's check mark is brief.
+      if (baton?.status === 'passed') {
+        setTimeout(() => {
+          const s = useSessionStore.getState().sessions.find((x) => x.id === sessionId)
+          if (s?.baton?.status === 'passed') useSessionStore.getState().setBaton(sessionId, null)
+        }, BATON_PASSED_BADGE_MS)
+      }
+    })
+    // Sessions main created on its own (a baton successor).
+    const unsubAdopted = window.forgeterm.onSessionAdopted((s) => {
+      const st = useSessionStore.getState()
+      if (st.sessions.some((x) => x.id === s.id)) return
+      st.addSession({ id: s.id, name: s.name, command: s.command, running: true })
+      if (s.focus) st.setActive(s.id)
+    })
+    // `ft send` from another session: show "from <sender>" on the row for a while.
+    const unsubRemote = window.forgeterm.onRemoteInput((sessionId, from) => {
+      const at = Date.now()
+      useSessionStore.getState().setRemoteInput(sessionId, { from, at })
+      setTimeout(() => {
+        const s = useSessionStore.getState().sessions.find((x) => x.id === sessionId)
+        if (s?.remoteInput?.at === at) useSessionStore.getState().setRemoteInput(sessionId, null)
+      }, REMOTE_INPUT_BADGE_MS)
+    })
+    return () => { unsubRename(); unsubClosed(); unsubInfo(); unsubContext(); unsubConversation(); unsubPeerNames(); unsubClaudeInfo(); unsubActivity(); unsubBaton(); unsubAdopted(); unsubRemote() }
   }, [])
 
   // Listen for session exits
@@ -368,7 +398,7 @@ function App() {
               command = buildResumeCommand(s.claudeSessionId, launch, s.command)
               idle = true
             }
-            const id = await window.forgeterm.createSession(s.name, command, idle, s.nameLocked, s.info)
+            const id = await window.forgeterm.createSession(s.name, command, idle, s.nameLocked, s.info, s.batonFrom)
             return id ? { id, name: s.name, command: s.command, running: !idle, info: s.info, conversationId: s.claudeSessionId } : null
           })
         )

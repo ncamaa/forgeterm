@@ -393,7 +393,7 @@
 
 /* Spinning arc inside the circle = "Claude is working" loading state */
 .context-spinner {
-  transform-origin: 50% 50%;
+  transform-origin: 10px 10px;
   animation: circle-spin 0.8s linear infinite;
 }
 
@@ -410,6 +410,94 @@
 @keyframes circle-pulse-unread {
   0%, 100% { filter: drop-shadow(0 0 2px #f8717160); }
   50% { filter: drop-shadow(0 0 7px #f87171cc); }
+}
+
+/* Baton: state glyph in place of the meter, row button, stalled actions */
+.baton-glyph {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  line-height: 1;
+}
+
+.baton-glyph-running {
+  animation: baton-bob 1.2s ease-in-out infinite;
+}
+
+@keyframes baton-bob {
+  0%, 100% { transform: translateX(0); }
+  50% { transform: translateX(2px); }
+}
+
+.baton-btn {
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 5px;
+  color: inherit;
+  font-size: 11px;
+  line-height: 1;
+  padding: 2px 4px;
+  cursor: pointer;
+  flex-shrink: 0;
+  z-index: 1;
+}
+
+.baton-btn:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.14);
+}
+
+.baton-btn:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
+
+.baton-btn-run.hot {
+  border-color: #f87171aa;
+  animation: baton-pulse 1.4s ease-in-out infinite;
+}
+
+@keyframes baton-pulse {
+  0%, 100% { box-shadow: 0 0 0 0 #f8717100; }
+  50% { box-shadow: 0 0 6px 1px #f87171aa; }
+}
+
+.baton-stalled-actions {
+  display: inline-flex;
+  gap: 3px;
+  flex-shrink: 0;
+}
+
+/* Row buttons (ring, info, baton, stop, menu) must never squeeze the title away. */
+.sidebar-session .session-name,
+.sidebar-session .session-name-stack {
+  min-width: 56px;
+}
+
+.baton-history-tag {
+  font-size: 10px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: rgba(251, 191, 36, 0.14);
+  color: #fbbf24;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.context-menu-emoji {
+  width: 12px;
+  text-align: center;
+  flex-shrink: 0;
+  font-size: 11px;
+}
+
+.context-menu-item.disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.context-menu-item.disabled:hover {
+  background: transparent;
 }
 
 /* Command Center status dots mirror the sidebar indicators */
@@ -461,6 +549,23 @@
   line-height: 1.3;
   padding: 0 4px 0 0;
   background: none;
+}
+/* "↪ from <sender>": an `ft send` from another session typed into this one.
+   Shown for a minute, fading out over the last part. */
+.remote-input-badge {
+  flex: 0 0 auto;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 10px;
+  line-height: 1.3;
+  color: #7dd3fc;
+  animation: remote-input-fade 60s linear forwards;
+}
+@keyframes remote-input-fade {
+  0%, 75% { opacity: 0.95; }
+  100% { opacity: 0; }
 }
 .session-info-panel-header .peer-name-badge {
   margin: 0 6px;
@@ -3820,7 +3925,7 @@
 /* --- Row grid: one template shared by header, projects and sessions --- */
 .cp-row {
   display: grid;
-  grid-template-columns: 26px minmax(150px, 0.85fr) minmax(0, 2.6fr) 52px 46px 58px;
+  grid-template-columns: 26px minmax(150px, 0.85fr) minmax(0, 2.6fr) 52px 60px 74px;
   align-items: center;
   gap: 10px;
   padding: 0 14px;
@@ -3947,6 +4052,11 @@
 .cp-tag-closed { color: #64748b; background: rgba(100, 116, 139, 0.1); }
 
 .cp-context.high { color: #fbbf24; }
+.cp-context { display: inline-flex; align-items: center; gap: 3px; font-variant-numeric: tabular-nums; }
+.cp-baton-btn { font-size: 11px; line-height: 1; }
+.cp-baton-btn:disabled { opacity: 0.35; cursor: not-allowed; }
+.cp-baton-btn.hot { animation: baton-pulse 1.4s ease-in-out infinite; border-radius: 5px; }
+.cp-baton-running { font-size: 12px; padding: 0 3px; }
 
 /* --- Status dots --- */
 .cp-dot {
