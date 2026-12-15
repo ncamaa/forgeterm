@@ -85,23 +85,44 @@ export function resolveTranscriptPath(conversationId: string, projectPath: strin
 // each ~/.claude-* identity dir. Most identities symlink to ~/.claude/projects,
 // so roots are deduped by realpath; ~/.claude-codama/projects is a separate
 // directory. Computed once and cached for the life of the process.
+// Alongside each root: the config dir names (".claude", ".claude-hsp") whose
+// projects dir resolves to it, i.e. the identities that may have written there.
 let projectsRootsCache: string[] | null = null
+let rootIdentitiesCache: Map<string, string[]> | null = null
 function allProjectsRoots(): string[] {
   if (projectsRootsCache) return projectsRootsCache
-  const roots = new Set<string>()
-  const add = (p: string) => {
-    try { roots.add(fs.realpathSync(p)) } catch { /* missing */ }
+  const roots = new Map<string, string[]>()
+  const add = (configDir: string) => {
+    try {
+      const real = fs.realpathSync(path.join(configDir, 'projects'))
+      const names = roots.get(real) ?? []
+      const name = path.basename(configDir)
+      if (!names.includes(name)) names.push(name)
+      roots.set(real, names)
+    } catch { /* missing */ }
   }
-  add(claudeProjectsRoot())
+  add(path.dirname(claudeProjectsRoot()))
   try {
     for (const name of fs.readdirSync(os.homedir())) {
-      if (name === '.claude' || name.startsWith('.claude-')) add(path.join(os.homedir(), name, 'projects'))
+      if (name === '.claude' || name.startsWith('.claude-')) add(path.join(os.homedir(), name))
     }
   } catch {
     /* home unreadable */
   }
-  projectsRootsCache = [...roots]
+  projectsRootsCache = [...roots.keys()]
+  rootIdentitiesCache = roots
   return projectsRootsCache
+}
+
+/**
+ * Config dir names (".claude", ".claude-hsp", ...) whose projects dir holds this
+ * transcript. More than one when identities share a symlinked projects dir.
+ */
+export function transcriptConfigDirNames(transcriptPath: string): string[] {
+  allProjectsRoots()
+  let root: string
+  try { root = fs.realpathSync(path.dirname(path.dirname(transcriptPath))) } catch { return [] }
+  return rootIdentitiesCache?.get(root) ?? []
 }
 
 const CONVERSATION_FILE_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.jsonl$/i
@@ -549,4 +570,232 @@ export async function readTranscriptTurns(file: string, maxTurns: number): Promi
     }
   }
   return turns.slice(-Math.max(1, maxTurns))
+}
+
+// --- Session time bounds (first / last message timestamps) ---
+
+const boundsCache = new Map<string, { mtimeMs: number; size: number; first?: number; last?: number }>()
+const BOUNDS_SPAN = 256 * 1024
+
+function entryTimestamp(line: string): number | undefined {
+  if (!line.includes('"timestamp"')) return undefined
+  try {
+    const entry = JSON.parse(line)
+    if (entry?.type !== 'user' && entry?.type !== 'assistant') return undefined
+    const t = entry.timestamp ? Date.parse(entry.timestamp) : NaN
+    return Number.isFinite(t) ? t : undefined
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * Timestamps of the first and last user/assistant entries of a transcript. Reads
+ * at most 256KB from each end and caches by mtime + size, so a menu can ask freely.
+ */
+export function transcriptTimeBounds(file: string): { first?: number; last?: number } {
+  let st: fs.Stats
+  try { st = fs.statSync(file) } catch { return {} }
+  const hit = boundsCache.get(file)
+  if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) return hit
+  let first: number | undefined
+  let last: number | undefined
+  let fd: number
+  try { fd = fs.openSync(file, 'r') } catch { return {} }
+  try {
+    const headLen = Math.min(st.size, BOUNDS_SPAN)
+    const head = Buffer.alloc(headLen)
+    fs.readSync(fd, head, 0, headLen, 0)
+    for (const line of head.toString('utf-8').split('\n')) {
+      first = entryTimestamp(line)
+      if (first !== undefined) break
+    }
+    const tailStart = Math.max(0, st.size - BOUNDS_SPAN)
+    const tail = Buffer.alloc(st.size - tailStart)
+    fs.readSync(fd, tail, 0, tail.length, tailStart)
+    const lines = tail.toString('utf-8').split('\n')
+    if (tailStart > 0) lines.shift()
+    for (let i = lines.length - 1; i >= 0 && last === undefined; i--) last = entryTimestamp(lines[i])
+  } finally {
+    fs.closeSync(fd)
+  }
+  if (boundsCache.size > 200) boundsCache.clear()
+  const entry = { mtimeMs: st.mtimeMs, size: st.size, first, last }
+  boundsCache.set(file, entry)
+  return entry
+}
+
+// --- Searching every transcript on the machine ---
+
+export interface HistoryScanHit {
+  conversationId: string
+  transcriptPath: string
+  /** The conversation's working dir (the project it ran in), if recorded. */
+  cwd?: string
+  /** Claude's own title for it (/rename, AI title or summary), if any. */
+  claudeTitle?: string
+  /** First real user prompt, collapsed. */
+  firstPrompt?: string
+  matches: TranscriptMatch[]
+  mtimeMs: number
+}
+
+export interface HistoryScanOptions {
+  perTargetLimit?: number
+  /** Stop after this many matching conversations. */
+  maxHits?: number
+  /** Conversations to leave out (already open somewhere). */
+  exclude?: Set<string>
+  isCancelled: () => boolean
+  /** Receives hits as they are found; `scanned` / `total` count files. */
+  onHits: (hits: HistoryScanHit[], scanned: number, total: number) => void
+}
+
+const READ_CONCURRENCY = 4
+
+// The JSON-escaped, lowercased form a term takes in the raw file text.
+function rawNeedle(term: string): string {
+  return JSON.stringify(term).slice(1, -1).toLowerCase()
+}
+
+function lastJsonString(raw: string, re: RegExp): string | undefined {
+  let found: string | undefined
+  for (const m of raw.matchAll(re)) found = m[1]
+  if (found === undefined) return undefined
+  try { return JSON.parse(`"${found}"`) as string } catch { return undefined }
+}
+
+function transcriptMeta(raw: string, lines: string[]): Pick<HistoryScanHit, 'cwd' | 'claudeTitle' | 'firstPrompt'> {
+  const cwdMatch = /"cwd":"((?:[^"\\]|\\.)*)"/.exec(raw)
+  let cwd: string | undefined
+  if (cwdMatch) { try { cwd = JSON.parse(`"${cwdMatch[1]}"`) } catch { /* bad escape */ } }
+  const claudeTitle =
+    lastJsonString(raw, /"customTitle":"((?:[^"\\]|\\.)*)"/g) ??
+    lastJsonString(raw, /"aiTitle":"((?:[^"\\]|\\.)*)"/g) ??
+    lastJsonString(raw, /"type":"summary","summary":"((?:[^"\\]|\\.)*)"/g)
+  let firstPrompt: string | undefined
+  for (const line of lines) {
+    if (!line.includes('"type":"user"')) continue
+    let entry: any
+    try { entry = JSON.parse(line) } catch { continue }
+    if (entry?.type !== 'user' || entry.isMeta || entry.isSidechain || !entry.message) continue
+    const text = promptText(entry.message.content)
+    // Slash commands and their output are logged as user entries in tags.
+    if (!text || /^<(command-|local-command)/.test(text) || text.startsWith('Caveat:')) continue
+    firstPrompt = collapse(text)
+    break
+  }
+  return { cwd, claudeTitle: claudeTitle ? collapse(claudeTitle) : undefined, firstPrompt }
+}
+
+async function listConversationFiles(): Promise<{ file: string; id: string; mtimeMs: number }[]> {
+  const out: { file: string; id: string; mtimeMs: number }[] = []
+  for (const root of allProjectsRoots()) {
+    let dirs: string[]
+    try { dirs = await fs.promises.readdir(root) } catch { continue }
+    for (const dir of dirs) {
+      let names: string[]
+      try { names = await fs.promises.readdir(path.join(root, dir)) } catch { continue }
+      // Top level only: subagent transcripts live in nested folders.
+      const files = names.filter((n) => CONVERSATION_FILE_RE.test(n)).map((n) => path.join(root, dir, n))
+      const stats = await Promise.all(files.map((f) => fs.promises.stat(f).catch(() => null)))
+      files.forEach((file, i) => {
+        const st = stats[i]
+        if (st?.isFile() && st.size > 0) out.push({ file, id: path.basename(file, '.jsonl'), mtimeMs: st.mtimeMs })
+      })
+    }
+  }
+  return out.sort((a, b) => b.mtimeMs - a.mtimeMs)
+}
+
+const SCAN_WINDOW = 2 * 1024 * 1024
+const PARSE_SLICE = 400
+const yieldToLoop = () => new Promise<void>((r) => setImmediate(r))
+
+// Matches in one transcript's raw text, or null. Works through the text in ~2MB
+// windows and parses lines in slices, yielding in between, so even a 100MB
+// transcript never blocks the main process for long. Only lines that contain a
+// term are JSON-parsed, and only when every term occurs somewhere in the file.
+async function scanRaw(raw: string, phrase: string, terms: string[], needles: string[], limit: number): Promise<{ matches: TranscriptMatch[]; lines: string[] } | null> {
+  const seen = new Set<string>()
+  const candidates: { line: string; index: number }[] = []
+  let lineIndex = 0
+  for (let pos = 0; pos < raw.length;) {
+    let end = Math.min(raw.length, pos + SCAN_WINDOW)
+    const nl = end < raw.length ? raw.indexOf('\n', end) : -1
+    end = nl === -1 ? raw.length : nl + 1
+    const lower = raw.slice(pos, end).toLowerCase()
+    const hit = needles.filter((n) => lower.includes(n))
+    if (hit.length) {
+      hit.forEach((n) => seen.add(n))
+      const lowerLines = lower.split('\n')
+      const rawLines = raw.slice(pos, end).split('\n')
+      for (let i = 0; i < lowerLines.length; i++) {
+        if (lowerLines[i] && hit.some((n) => lowerLines[i].includes(n))) candidates.push({ line: rawLines[i], index: lineIndex + i })
+      }
+      lineIndex += lowerLines.length - 1
+    } else {
+      for (let i = 0; i < lower.length; i++) if (lower.charCodeAt(i) === 10) lineIndex++
+    }
+    pos = end
+    if (pos < raw.length) await yieldToLoop()
+  }
+  if (seen.size < needles.length) return null
+  const segments: Segment[] = []
+  for (let i = 0; i < candidates.length; i++) {
+    if (i > 0 && i % PARSE_SLICE === 0) await yieldToLoop()
+    let entry: any
+    try { entry = JSON.parse(candidates[i].line) } catch { continue }
+    if (entry?.isSidechain) continue
+    const segs = extractSegments(entry, candidates[i].index)
+    if (segs.length) segments.push(...segs)
+  }
+  let matches = scanPhrase(segments, phrase, limit)
+  if (matches.length === 0 && terms.length > 1) matches = scanTerms(segments, terms, limit) ?? []
+  if (!matches.length) return null
+  // Metadata only needs the head of the file (first prompt).
+  const head = raw.slice(0, 512 * 1024).split('\n')
+  return { matches, lines: head }
+}
+
+/**
+ * Search every top-level Claude transcript on the machine (all identities),
+ * newest file first. Files are prefiltered on their raw text before any JSON is
+ * parsed, hits stream out through `onHits`, and the scan stops when cancelled or
+ * when `maxHits` conversations matched.
+ */
+export async function scanAllTranscripts(query: string, opts: HistoryScanOptions): Promise<{ scanned: number; total: number; capped: boolean }> {
+  const phrase = query.trim().toLowerCase().replace(/\s+/g, ' ')
+  if (!phrase) return { scanned: 0, total: 0, capped: false }
+  const terms = [...new Set(phrase.split(' ').filter(Boolean))]
+  const needles = terms.map(rawNeedle)
+  const limit = opts.perTargetLimit ?? 8
+  const maxHits = opts.maxHits ?? 60
+  const files = (await listConversationFiles()).filter((f) => !opts.exclude?.has(f.id))
+  const seen = new Set<string>()
+  let scanned = 0
+  let hitCount = 0
+  for (let i = 0; i < files.length; i += READ_CONCURRENCY) {
+    if (opts.isCancelled()) break
+    const chunk = files.slice(i, i + READ_CONCURRENCY).filter((f) => !seen.has(f.id))
+    chunk.forEach((f) => seen.add(f.id))
+    const raws = await Promise.all(chunk.map((f) => fs.promises.readFile(f.file, 'utf-8').catch(() => '')))
+    const hits: HistoryScanHit[] = []
+    for (let j = 0; j < chunk.length; j++) {
+      if (opts.isCancelled()) break
+      const found = raws[j] ? await scanRaw(raws[j], phrase, terms, needles, limit) : null
+      if (found && hitCount < maxHits) {
+        hitCount++
+        hits.push({ conversationId: chunk[j].id, transcriptPath: chunk[j].file, mtimeMs: chunk[j].mtimeMs, matches: found.matches, ...transcriptMeta(raws[j], found.lines) })
+      }
+      raws[j] = ''
+      // Each big file is a synchronous scan; yield between them so IPC keeps flowing.
+      await new Promise((r) => setImmediate(r))
+    }
+    scanned = Math.min(files.length, i + READ_CONCURRENCY)
+    if (opts.isCancelled()) break
+    opts.onHits(hits, scanned, files.length)
+    if (hitCount >= maxHits) return { scanned, total: files.length, capped: true }
+  }
+  return { scanned, total: files.length, capped: false }
 }

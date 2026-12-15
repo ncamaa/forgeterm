@@ -8,6 +8,7 @@ import { ThemeEditor } from './components/ThemeEditor'
 import { ProjectSettings } from './components/ProjectSettings'
 import { ProjectSwitcher } from './components/ProjectSwitcher'
 import { HelpModal } from './components/HelpModal'
+import { UsageModal } from './components/UsageModal'
 import { CliInstallModal } from './components/CliInstallModal'
 import { RemoteAccessModal } from './components/RemoteAccessModal'
 import { SessionInfoPanel } from './components/SessionInfoPanel'
@@ -15,7 +16,7 @@ import { Dashboard } from './components/Dashboard'
 import { UpdateBanner } from './components/UpdateBanner'
 import { ClaudeConnectionBanner } from './components/ClaudeConnectionBanner'
 import { useSessionStore } from './store/sessionStore'
-import type { ForgeTermConfig, CliStatus, ClaudeLaunch, HistoricalSession } from '../shared/types'
+import type { ForgeTermConfig, CliStatus, ClaudeLaunch, HistoricalSession, PendingSessionStart } from '../shared/types'
 import type { WindowTheme } from './themes'
 import { launchFor, sessionIdentity } from '../shared/claudeCli'
 import { BATON_PASSED_BADGE_MS } from '../shared/baton'
@@ -46,6 +47,15 @@ function buildClaudeCommand(launch: ClaudeLaunch): string {
   return [launch.cliName, ...launch.resumeArgs].join(' ')
 }
 
+// Resume command for a conversation, after main checks the id the way Play does
+// (prepareClaudeResume): a missing transcript falls back to the project's newest
+// conversation not in `exclude`, else a fresh Claude of the same identity.
+async function resolveResumeCommand(conversationId: string, launch: ClaudeLaunch, sourceCommand: string | undefined, exclude: string[]): Promise<{ command: string; conversationId?: string }> {
+  const r = await window.forgeterm.resolveResume(conversationId, exclude).catch(() => ({ conversationId }))
+  if (r.conversationId) return { command: buildResumeCommand(r.conversationId, launch, sourceCommand), conversationId: r.conversationId }
+  return { command: buildClaudeCommand(launchFor(launch, sessionIdentity(sourceCommand, launch))) }
+}
+
 const DEFAULT_SESSION_NAME = 'Claude'
 
 const isDashboard = new URLSearchParams(window.location.search).get('mode') === 'dashboard'
@@ -64,6 +74,7 @@ function App() {
   const [showProjectSettings, setShowProjectSettings] = useState(false)
   const [showProjectSwitcher, setShowProjectSwitcher] = useState(false)
   const [showHelp, setShowHelp] = useState(false)
+  const [showUsage, setShowUsage] = useState(false)
   const [showWelcome, setShowWelcome] = useState(false)
   const [showCliInstall, setShowCliInstall] = useState(false)
   const [showCliPrompt, setShowCliPrompt] = useState(false)
@@ -109,9 +120,24 @@ function App() {
 
   // Drain any sessions queued by the `ft start` CLI for this window and focus the
   // last one. Runs after initial sessions are set up, and whenever main flushes.
-  const consumePendingStarts = useCallback(async () => {
-    const pending = await window.forgeterm.takePendingStarts()
+  const consumePendingStarts = useCallback(async (prefetched?: PendingSessionStart[]) => {
+    const pending = prefetched ?? await window.forgeterm.takePendingStarts()
     for (const req of pending) {
+      if (req.resume) {
+        // A clicked search result: resume that conversation with the CLI main picked.
+        const { conversationId, cliName } = req.resume
+        const open = useSessionStore.getState().sessions.find((s) => s.conversationId === conversationId)
+        if (open) { setActive(open.id); continue }
+        const launch = launchFor(await window.forgeterm.getClaudeLaunch(), cliName)
+        const exclude = useSessionStore.getState().sessions.map((s) => s.conversationId).filter(Boolean) as string[]
+        const resolved = await resolveResumeCommand(conversationId, launch, cliName, exclude)
+        const id = await window.forgeterm.createSession(req.name, resolved.command, false, undefined, undefined, undefined, req.token)
+        if (id) {
+          addSession({ id, name: req.name, command: resolved.command, running: true, conversationId: resolved.conversationId })
+          setActive(id)
+        }
+        continue
+      }
       const id = await window.forgeterm.createSession(req.name, req.command, req.idle, undefined, undefined, undefined, req.token)
       if (id) {
         addSession({ id, name: req.name, command: req.command, running: !req.idle })
@@ -157,16 +183,20 @@ function App() {
           sorted.map(async (s) => {
             let command = s.command
             let idle = !s.wasRunning
+            let conversationId: string | undefined
 
             if (s.claudeSessionId) {
               // Don't auto-resume Claude sessions on open: come up stopped, the
               // user resumes via the play button or the info-panel Resume button.
-              command = buildResumeCommand(s.claudeSessionId, launch, s.command)
+              const others = sorted.map((o) => o.claudeSessionId).filter((c): c is string => !!c && c !== s.claudeSessionId)
+              const resolved = await resolveResumeCommand(s.claudeSessionId, launch, s.command, others)
+              command = resolved.command
+              conversationId = resolved.conversationId
               idle = true
             }
 
-            const id = await window.forgeterm.createSession(s.name, command, idle, s.nameLocked, s.info, s.batonFrom)
-            return id ? { id, name: s.name, command: s.command, running: !idle, info: s.info, conversationId: s.claudeSessionId } : null
+            const id = await window.forgeterm.createSession(s.name, command, idle, s.nameLocked, s.info, s.batonFrom, undefined, { startedAt: s.startedAt, lastInputAt: s.lastInputAt })
+            return id ? { id, name: s.name, command: s.command, running: !idle, info: s.info, conversationId } : null
           })
         )
         for (const r of results) {
@@ -204,7 +234,12 @@ function App() {
           if (r) addSession(r)
         }
       } else {
-        await createSession('shell')
+        // Opened to resume a conversation (search result click): that session
+        // is the only new one, no default empty shell next to it.
+        const pending = await window.forgeterm.takePendingStarts()
+        if (!pending.some((p) => p.resume)) await createSession('shell')
+        await consumePendingStarts(pending)
+        return
       }
 
       await consumePendingStarts()
@@ -345,6 +380,10 @@ function App() {
   }, [])
 
   useEffect(() => {
+    return window.forgeterm.onOpenUsage(() => setShowUsage(true))
+  }, [])
+
+  useEffect(() => {
     return window.forgeterm.onOpenProjectSettings(() => setShowProjectSettings(true))
   }, [])
 
@@ -394,12 +433,16 @@ function App() {
           sorted.map(async (s) => {
             let command = s.command
             let idle = !s.wasRunning
+            let conversationId: string | undefined
             if (s.claudeSessionId) {
-              command = buildResumeCommand(s.claudeSessionId, launch, s.command)
+              const others = sorted.map((o) => o.claudeSessionId).filter((c): c is string => !!c && c !== s.claudeSessionId)
+              const resolved = await resolveResumeCommand(s.claudeSessionId, launch, s.command, others)
+              command = resolved.command
+              conversationId = resolved.conversationId
               idle = true
             }
-            const id = await window.forgeterm.createSession(s.name, command, idle, s.nameLocked, s.info, s.batonFrom)
-            return id ? { id, name: s.name, command: s.command, running: !idle, info: s.info, conversationId: s.claudeSessionId } : null
+            const id = await window.forgeterm.createSession(s.name, command, idle, s.nameLocked, s.info, s.batonFrom, undefined, { startedAt: s.startedAt, lastInputAt: s.lastInputAt })
+            return id ? { id, name: s.name, command: s.command, running: !idle, info: s.info, conversationId } : null
           })
         )
         for (const r of results) {
@@ -426,7 +469,12 @@ function App() {
           if (r) addSession(r)
         }
       } else {
-        await createSession('shell')
+        // Opened to resume a conversation (search result click): that session
+        // is the only new one, no default empty shell next to it.
+        const pending = await window.forgeterm.takePendingStarts()
+        if (!pending.some((p) => p.resume)) await createSession('shell')
+        await consumePendingStarts(pending)
+        return
       }
 
       await consumePendingStarts()
@@ -672,19 +720,38 @@ function App() {
     setInfoPanelSessionId(null)
   }, [claudeLaunch, addSession, setActive])
 
+  // Switch to a session of this window (search results, reopen of a conversation
+  // that is already open).
+  const activateSession = useCallback((sessionId: string) => {
+    setActive(sessionId)
+  }, [setActive])
+
   // Reopen a closed/historical session as a new one. Claude sessions resume the
-  // conversation; other shells re-run their stored command.
+  // conversation; other shells re-run their stored command. A conversation that
+  // is already open in this window is focused instead of opened twice.
   const handleReopenHistorical = useCallback(async (h: HistoricalSession) => {
-    const command = h.conversationId ? buildResumeCommand(h.conversationId, claudeLaunch, h.command) : h.command
+    setShowHistory(false)
+    setShowModal(false)
+    const open = h.conversationId ? useSessionStore.getState().sessions.find((s) => s.conversationId === h.conversationId) : undefined
+    if (open) {
+      activateSession(open.id)
+      return
+    }
+    let command = h.command
+    let conversationId: string | undefined
+    if (h.conversationId) {
+      const exclude = useSessionStore.getState().sessions.map((s) => s.conversationId).filter(Boolean) as string[]
+      const resolved = await resolveResumeCommand(h.conversationId, claudeLaunch, h.command, exclude)
+      command = resolved.command
+      conversationId = resolved.conversationId
+    }
     const id = await window.forgeterm.createSession(h.name, command, undefined, undefined, h.info)
     if (id) {
-      addSession({ id, name: h.name, command, running: true, conversationId: h.conversationId })
+      addSession({ id, name: h.name, command, running: true, conversationId })
       if (h.info) useSessionStore.getState().setSessionInfo(id, h.info)
       setActive(id)
     }
-    setShowHistory(false)
-    setShowModal(false)
-  }, [claudeLaunch, addSession, setActive])
+  }, [claudeLaunch, addSession, setActive, activateSession])
 
   // Reopen the single most-recently-closed session (Chrome-style Cmd+Shift+T).
   // Picks the newest closed session for this project that isn't already open.
@@ -976,6 +1043,13 @@ function App() {
         />
       )}
 
+      {showUsage && (
+        <UsageModal
+          accentColor={accentColor}
+          onClose={() => setShowUsage(false)}
+        />
+      )}
+
       {showHelp && (
         <HelpModal
           accentColor={accentColor}
@@ -1009,8 +1083,10 @@ function App() {
           sessions={sessions}
           accentColor={accentColor}
           projectPath={projectPath}
+          projectName={displayName}
           scope={globalSearchScope}
           onReveal={handleRevealMatch}
+          onActivateSession={activateSession}
           onClose={() => setShowGlobalSearch(false)}
         />
       )}

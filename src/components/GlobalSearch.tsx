@@ -1,47 +1,63 @@
 import { useState, useEffect, useRef, useCallback, type KeyboardEvent } from 'react'
 import type { Session } from '../store/sessionStore'
-import type { TranscriptMatch } from '../../shared/types'
+import type { SearchHitGroup, HistorySearchBatch, TranscriptMatch } from '../../shared/types'
+import { formatShortDateTime } from '../../shared/formatDate'
 import { searchAllTerminals, getSessionLastOutput } from './TerminalView'
 
 interface GlobalSearchProps {
   sessions: Session[]
   accentColor: string
   projectPath: string
+  projectName: string
   /** 'all' searches every open session; a session id scopes to that one (Cmd+F on a Claude session). */
   scope: 'all' | string
   onReveal: (sessionId: string, line: number, col: number, length: number) => void
+  /** Make a session of this window active (shared with reopen-from-history). */
+  onActivateSession: (sessionId: string) => void
   onClose: () => void
 }
 
 const MAX_PER_SESSION = 8
 
-// A match in a live terminal buffer (non-Claude session) - reveal-able in place.
-interface TerminalMatch {
-  source: 'terminal'
-  line: number
-  col: number
+// One result row. `terminal` = this window's shell buffer (reveal-able in place);
+// `shell` = another window's shell output; `transcript` = a Claude transcript entry.
+interface Row {
+  key: string
+  kind: 'terminal' | 'shell' | 'transcript'
   preview: string
+  col: number
+  length: number
+  line?: number
+  role?: TranscriptMatch['role']
+  matchKind?: TranscriptMatch['kind']
+  timestamp?: number
 }
 
-// A match in a Claude transcript on disk - shown inline (Claude can't be scrolled).
-interface DiskMatch extends TranscriptMatch {
-  source: 'transcript'
-}
-
-type Match = TerminalMatch | DiskMatch
-
-interface Group {
-  sessionId: string
-  sessionName: string
+interface ViewGroup {
+  key: string
+  source: 'live' | 'history'
+  projectPath: string
+  projectName: string
+  title: string
   isClaude: boolean
-  matches: Match[]
-  total: number
+  isCurrentWindow: boolean
+  sessionId?: string
+  conversationId?: string
+  transcriptPath?: string
+  rows: Row[]
   recency: number
 }
 
 interface FlatRow {
-  sessionId: string
-  match: Match
+  group: ViewGroup
+  row: Row
+}
+
+interface HistoryProgress {
+  scanned: number
+  total: number
+  done: boolean
+  capped?: boolean
 }
 
 const ROLE_LABEL: Record<string, string> = {
@@ -49,13 +65,6 @@ const ROLE_LABEL: Record<string, string> = {
   thinking: 'thinking',
   tool_use: 'tool',
   tool_result: 'output',
-}
-
-// Highlight length for a row: transcript matches carry their own (a multi-term
-// query highlights the term that matched, not the whole query); terminal matches
-// always matched the query verbatim.
-function matchLen(m: Match, query: string): number {
-  return m.source === 'transcript' ? m.matchLength : query.length
 }
 
 // Render a one-line preview windowed around the match, with the matched term
@@ -86,17 +95,57 @@ function FullSnippet({ preview, col, length }: { preview: string; col: number; l
   )
 }
 
-export function GlobalSearch({ sessions, accentColor, projectPath, scope, onReveal, onClose }: GlobalSearchProps) {
+function transcriptRows(groupKey: string, matches: TranscriptMatch[]): Row[] {
+  return matches.map((m) => ({
+    key: `${groupKey}:c:${m.msgIndex}:${m.col}`,
+    kind: 'transcript' as const,
+    preview: m.preview,
+    col: m.col,
+    length: m.matchLength,
+    role: m.role,
+    matchKind: m.kind,
+    timestamp: m.timestamp,
+  }))
+}
+
+function fromHit(g: SearchHitGroup): ViewGroup {
+  const rows = g.shellMatches?.length
+    ? g.shellMatches.map((m) => ({ key: `${g.key}:s:${m.line}:${m.col}`, kind: 'shell' as const, preview: m.preview, col: m.col, length: m.matchLength, line: m.line }))
+    : transcriptRows(g.key, g.matches)
+  return {
+    key: g.key,
+    source: g.source,
+    projectPath: g.projectPath,
+    projectName: g.projectName,
+    title: g.title,
+    isClaude: g.isClaude,
+    isCurrentWindow: !!g.isCurrentWindow,
+    sessionId: g.sessionId,
+    conversationId: g.conversationId,
+    transcriptPath: g.transcriptPath,
+    rows,
+    recency: g.recency,
+  }
+}
+
+let tokenSeq = 0
+
+export function GlobalSearch({ sessions, accentColor, projectPath, projectName, scope, onReveal, onActivateSession, onClose }: GlobalSearchProps) {
   const [query, setQuery] = useState('')
   const [debounced, setDebounced] = useState('')
-  const [groups, setGroups] = useState<Group[]>([])
+  const [liveGroups, setLiveGroups] = useState<ViewGroup[]>([])
+  const [historyMode, setHistoryMode] = useState(false)
+  const [historyGroups, setHistoryGroups] = useState<ViewGroup[]>([])
+  const [progress, setProgress] = useState<HistoryProgress | null>(null)
   const [selected, setSelected] = useState(0)
   const [expanded, setExpanded] = useState<Set<string>>(new Set())
   const inputRef = useRef<HTMLInputElement>(null)
   const selectedRef = useRef<HTMLButtonElement>(null)
+  const historyToken = useRef<string | null>(null)
 
-  const targets = scope === 'all' ? sessions : sessions.filter((s) => s.id === scope)
-  const scopedName = scope === 'all' ? null : targets[0]?.name
+  const scoped = scope !== 'all'
+  const scopedSession = scoped ? sessions.find((s) => s.id === scope) : undefined
+  const scopedName = scopedSession?.name
 
   useEffect(() => { inputRef.current?.focus() }, [])
 
@@ -106,86 +155,119 @@ export function GlobalSearch({ sessions, accentColor, projectPath, scope, onReve
     return () => clearTimeout(t)
   }, [query])
 
-  // Run the (async) search whenever the debounced query or session set changes.
-  // A request token guards against out-of-order transcript responses.
+  // Live results: this window's shells from their xterm buffers, plus (from main)
+  // every Claude session in every window and the other windows' shells.
   useEffect(() => {
-    if (!debounced) { setGroups([]); return }
+    if (!debounced) { setLiveGroups([]); return }
     let cancelled = false
-    const order = new Map(sessions.map((s, i) => [s.id, i]))
+    const inScope = new Set((scoped ? sessions.filter((s) => s.id === scope) : sessions).map((s) => s.id))
+    const claudeIds = new Set(sessions.filter((s) => s.conversationId).map((s) => s.id))
     const nameOf = new Map(sessions.map((s) => [s.id, s.name]))
-    const claudeIds = new Set(targets.filter((s) => s.conversationId).map((s) => s.id))
-    const inScope = new Set(targets.map((s) => s.id))
 
-    // 1. Terminal-buffer matches for non-Claude in-scope sessions (synchronous).
-    const termGroups: Group[] = []
+    const termGroups: ViewGroup[] = []
     for (const [sessionId, matches] of searchAllTerminals(debounced)) {
       if (!inScope.has(sessionId) || claudeIds.has(sessionId)) continue
+      const key = `live:${projectPath}:${sessionId}`
       termGroups.push({
-        sessionId,
-        sessionName: nameOf.get(sessionId) ?? 'session',
-        isClaude: false,
-        matches: matches.slice(0, MAX_PER_SESSION).map((m) => ({ source: 'terminal', line: m.line, col: m.col, preview: m.preview })),
-        total: matches.length,
+        key, source: 'live', projectPath, projectName, title: nameOf.get(sessionId) ?? 'session',
+        isClaude: false, isCurrentWindow: true, sessionId,
+        rows: matches.slice(0, MAX_PER_SESSION).map((m) => ({ key: `${key}:t:${m.line}:${m.col}`, kind: 'terminal' as const, preview: m.preview, col: m.col, length: debounced.length, line: m.line })),
         recency: getSessionLastOutput(sessionId),
       })
     }
 
-    // 2. Transcript matches for Claude sessions (async, on disk in main process).
-    const transcriptTargets = targets
-      .filter((s) => s.conversationId)
-      .map((s) => ({ id: s.id, conversationId: s.conversationId as string, projectPath }))
-
-    const finish = (diskGroups: Group[]) => {
+    const finish = (other: ViewGroup[]) => {
       if (cancelled) return
-      const merged = [...termGroups, ...diskGroups]
-      merged.sort((a, b) => {
-        if (b.recency !== a.recency) return b.recency - a.recency
-        return (order.get(a.sessionId) ?? 0) - (order.get(b.sessionId) ?? 0)
-      })
-      setGroups(merged)
+      setLiveGroups([...termGroups, ...other].sort((a, b) => b.recency - a.recency))
     }
 
-    if (transcriptTargets.length === 0) {
-      finish([])
+    if (scoped) {
+      // Cmd+F on one Claude session: just its transcript.
+      if (!scopedSession?.conversationId) { finish([]); return () => { cancelled = true } }
+      const key = `live:${projectPath}:${scope}`
+      window.forgeterm.searchTranscripts([{ id: key, conversationId: scopedSession.conversationId, projectPath }], debounced, MAX_PER_SESSION)
+        .then((results) => finish(results.map((r) => ({
+          key, source: 'live' as const, projectPath, projectName, title: scopedSession.name, isClaude: true,
+          isCurrentWindow: true, sessionId: scope, conversationId: scopedSession.conversationId,
+          rows: transcriptRows(key, r.matches), recency: 0,
+        }))))
+        .catch(() => finish([]))
     } else {
-      window.forgeterm.searchTranscripts(transcriptTargets, debounced, MAX_PER_SESSION).then((results) => {
-        const diskGroups: Group[] = results.map((r) => ({
-          sessionId: r.id,
-          sessionName: nameOf.get(r.id) ?? 'session',
-          isClaude: true,
-          matches: r.matches.map((m) => ({ source: 'transcript' as const, ...m })),
-          total: r.matches.length,
-          recency: Math.max(getSessionLastOutput(r.id), ...r.matches.map((m) => m.timestamp ?? 0)),
-        }))
-        finish(diskGroups)
-      }).catch(() => finish([]))
+      window.forgeterm.searchActiveSessions(debounced, MAX_PER_SESSION)
+        .then((groups) => finish(groups.map(fromHit)))
+        .catch(() => finish([]))
     }
-
     return () => { cancelled = true }
-  }, [debounced, sessions, scope, projectPath])
+  }, [debounced, sessions, scope, scoped, scopedSession, projectPath, projectName])
 
+  // Full history: started by the "Search all history" button, re-run for every
+  // new query while on, cancelled on query change and when the panel closes.
+  useEffect(() => {
+    if (scoped || !historyMode || !debounced) {
+      setHistoryGroups([])
+      setProgress(null)
+      return
+    }
+    const token = `h${Date.now()}-${++tokenSeq}`
+    historyToken.current = token
+    setHistoryGroups([])
+    setProgress({ scanned: 0, total: 0, done: false })
+    const unsub = window.forgeterm.onHistorySearchBatch((batch: HistorySearchBatch) => {
+      if (batch.token !== token) return
+      if (batch.groups.length) setHistoryGroups((prev) => [...prev, ...batch.groups.map(fromHit)].sort((a, b) => b.recency - a.recency))
+      setProgress({ scanned: batch.scanned, total: batch.total, done: batch.done, capped: batch.capped })
+    })
+    window.forgeterm.startHistorySearch(token, debounced, MAX_PER_SESSION)
+    return () => {
+      unsub()
+      window.forgeterm.cancelHistorySearch(token)
+      if (historyToken.current === token) historyToken.current = null
+    }
+  }, [historyMode, debounced, scoped])
+
+  const groups = [...liveGroups, ...historyGroups]
   const flat: FlatRow[] = []
-  for (const g of groups) for (const m of g.matches) flat.push({ sessionId: g.sessionId, match: m })
+  for (const g of groups) for (const r of g.rows) flat.push({ group: g, row: r })
 
-  useEffect(() => { setSelected(0) }, [flat.length])
+  useEffect(() => { setSelected((s) => Math.min(s, Math.max(0, flat.length - 1))) }, [flat.length])
+  useEffect(() => { setSelected(0) }, [debounced])
   useEffect(() => { selectedRef.current?.scrollIntoView({ block: 'nearest' }) }, [selected])
 
-  const rowKey = (sessionId: string, m: Match) =>
-    m.source === 'terminal' ? `${sessionId}:t:${m.line}:${m.col}` : `${sessionId}:c:${m.msgIndex}:${m.col}`
+  const toggleExpanded = useCallback((key: string) => {
+    setExpanded((prev) => {
+      const next = new Set(prev)
+      next.has(key) ? next.delete(key) : next.add(key)
+      return next
+    })
+  }, [])
 
-  const activateRow = useCallback((row: FlatRow) => {
-    if (row.match.source === 'terminal') {
-      onReveal(row.sessionId, row.match.line, row.match.col, debounced.length)
-    } else {
-      // Transcript match: toggle inline expansion (no terminal to scroll to).
-      const key = rowKey(row.sessionId, row.match)
-      setExpanded((prev) => {
-        const next = new Set(prev)
-        next.has(key) ? next.delete(key) : next.add(key)
-        return next
-      })
+  const activateRow = useCallback(({ group, row }: FlatRow) => {
+    if (group.source === 'live' && group.isCurrentWindow && group.sessionId) {
+      if (row.kind === 'terminal' && row.line !== undefined) {
+        onReveal(group.sessionId, row.line, row.col, row.length)
+        return
+      }
+      // Claude can't be scrolled to the match: switch to it and expand the row.
+      onActivateSession(group.sessionId)
+      toggleExpanded(row.key)
+      return
     }
-  }, [onReveal, debounced])
+    if (group.source === 'live' && group.sessionId) {
+      void window.forgeterm.openSearchResult({ source: 'live', projectPath: group.projectPath, sessionId: group.sessionId })
+      onClose()
+      return
+    }
+    if (group.conversationId) {
+      void window.forgeterm.openSearchResult({
+        source: 'history',
+        projectPath: group.projectPath,
+        conversationId: group.conversationId,
+        transcriptPath: group.transcriptPath,
+        title: group.title,
+      })
+      onClose()
+    }
+  }, [onReveal, onActivateSession, onClose, toggleExpanded])
 
   const handleKeyDown = useCallback((e: KeyboardEvent) => {
     if (e.key === 'Escape') { e.preventDefault(); onClose(); return }
@@ -198,12 +280,54 @@ export function GlobalSearch({ sessions, accentColor, projectPath, scope, onReve
     }
   }, [flat, selected, activateRow, onClose])
 
-  // Prefix-sum offsets so each rendered match knows its flat-list index.
-  const offsets: number[] = []
-  {
-    let acc = 0
-    for (const g of groups) { offsets.push(acc); acc += g.matches.length }
-  }
+  const renderGroup = (g: ViewGroup, startIdx: number) => (
+    <div className="global-search-group" key={g.key} data-group-source={g.source}>
+      <div className="global-search-group-header">
+        <span className="global-search-group-project" title={g.projectPath}>{g.projectName}</span>
+        <span className="global-search-group-name" title={g.title}>{g.title}</span>
+        {g.source === 'live' && !g.isCurrentWindow && <span className="global-search-group-tag other-window">other window</span>}
+        {g.source === 'history' && <span className="global-search-group-tag history">closed</span>}
+        <span className="global-search-group-count">{g.rows.length}{g.rows.length >= MAX_PER_SESSION ? '+' : ''} match{g.rows.length === 1 ? '' : 'es'}</span>
+      </div>
+      {g.rows.map((r, j) => {
+        const idx = startIdx + j
+        const isSel = idx === selected
+        const isExpanded = r.kind === 'transcript' && expanded.has(r.key)
+        return (
+          <button
+            key={r.key}
+            ref={isSel ? selectedRef : undefined}
+            className={`global-search-result${isSel ? ' selected' : ''}${r.kind === 'transcript' ? ' transcript' : ''}`}
+            style={isSel ? { borderColor: accentColor } : undefined}
+            onClick={() => activateRow({ group: g, row: r })}
+            onMouseEnter={() => setSelected(idx)}
+          >
+            <span className="global-search-row-meta">
+              {r.kind === 'transcript' && (
+                <span className={`global-search-roletag role-${r.role} kind-${r.matchKind}`}>
+                  {r.role === 'user' ? 'you' : ROLE_LABEL[r.matchKind ?? ''] ?? 'claude'}
+                </span>
+              )}
+              {r.timestamp ? <span className="global-search-row-time">{formatShortDateTime(r.timestamp)}</span> : null}
+            </span>
+            {isExpanded
+              ? <span className="global-search-snippet expanded"><FullSnippet preview={r.preview} col={r.col} length={r.length} /></span>
+              : <Snippet preview={r.preview} col={r.col} length={r.length} />}
+          </button>
+        )
+      })}
+    </div>
+  )
+
+  let offset = 0
+  const liveRendered = liveGroups.map((g) => { const el = renderGroup(g, offset); offset += g.rows.length; return el })
+  const historyRendered = historyGroups.map((g) => { const el = renderGroup(g, offset); offset += g.rows.length; return el })
+
+  const historyStatus = progress
+    ? progress.done
+      ? `${historyGroups.length} closed conversation${historyGroups.length === 1 ? '' : 's'}${progress.capped ? ' (first results only, refine the search for more)' : ''}, ${progress.scanned} of ${progress.total} transcripts searched`
+      : `Searching history… ${progress.scanned}${progress.total ? ` of ${progress.total}` : ''} transcripts`
+    : ''
 
   return (
     <div className="global-search-overlay" onClick={onClose}>
@@ -217,7 +341,7 @@ export function GlobalSearch({ sessions, accentColor, projectPath, scope, onReve
             ref={inputRef}
             className="global-search-input"
             type="text"
-            placeholder={scopedName ? `Search “${scopedName}”…` : 'Search all open sessions…'}
+            placeholder={scopedName ? `Search “${scopedName}”…` : historyMode ? 'Search open sessions and all Claude history…' : 'Search open sessions in every window…'}
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             onKeyDown={handleKeyDown}
@@ -230,50 +354,42 @@ export function GlobalSearch({ sessions, accentColor, projectPath, scope, onReve
             <div className="global-search-empty">
               {scopedName
                 ? `Search the full conversation of “${scopedName}”.`
-                : 'Search every open session - full Claude history, plus other shells’ scrollback.'}
+                : historyMode
+                  ? 'Searching every open session plus every Claude conversation on this Mac.'
+                  : 'Search every open session in every window: full Claude history, plus shell scrollback.'}
             </div>
           )}
-          {debounced && flat.length === 0 && (
-            <div className="global-search-empty">No matches for &ldquo;{debounced}&rdquo;.</div>
+          {debounced && liveGroups.length === 0 && !historyMode && (
+            <div className="global-search-empty">No matches in open sessions for &ldquo;{debounced}&rdquo;.</div>
           )}
-          {groups.map((g, gi) => (
-            <div className="global-search-group" key={g.sessionId}>
-              <div className="global-search-group-header">
-                <span className="global-search-group-name">{g.sessionName}</span>
-                {g.isClaude && <span className="global-search-group-tag">transcript</span>}
-                <span className="global-search-group-count">{g.total}{g.total >= MAX_PER_SESSION ? '+' : ''} match{g.total === 1 ? '' : 'es'}</span>
-              </div>
-              {g.matches.map((m, j) => {
-                const idx = offsets[gi] + j
-                const isSel = idx === selected
-                const key = rowKey(g.sessionId, m)
-                const isExpanded = m.source === 'transcript' && expanded.has(key)
-                return (
-                  <button
-                    key={key}
-                    ref={isSel ? selectedRef : undefined}
-                    className={`global-search-result${isSel ? ' selected' : ''}${m.source === 'transcript' ? ' transcript' : ''}`}
-                    style={isSel ? { borderColor: accentColor } : undefined}
-                    onClick={() => activateRow({ sessionId: g.sessionId, match: m })}
-                    onMouseEnter={() => setSelected(idx)}
-                  >
-                    {m.source === 'transcript' && (
-                      <span className={`global-search-roletag role-${m.role} kind-${m.kind}`}>
-                        {m.role === 'user' ? 'you' : ROLE_LABEL[m.kind] ?? 'claude'}
-                      </span>
-                    )}
-                    {isExpanded
-                      ? <span className="global-search-snippet expanded"><FullSnippet preview={m.preview} col={m.col} length={matchLen(m, debounced)} /></span>
-                      : <Snippet preview={m.preview} col={m.col} length={matchLen(m, debounced)} />}
-                  </button>
-                )
-              })}
-              {g.total > g.matches.length && (
-                <div className="global-search-more">+{g.total - g.matches.length} more in this session</div>
-              )}
+          {liveRendered}
+          {historyMode && debounced && (
+            <div className="global-search-section-header">
+              <span>All history</span>
+              <span className="global-search-section-status">{historyStatus}</span>
             </div>
-          ))}
+          )}
+          {historyRendered}
+          {historyMode && debounced && progress?.done && historyGroups.length === 0 && (
+            <div className="global-search-empty">No closed conversations match &ldquo;{debounced}&rdquo;.</div>
+          )}
         </div>
+
+        {!scoped && (
+          <div className="global-search-footer">
+            <span className="global-search-footer-scope">
+              {historyMode ? 'Open sessions + all Claude history' : 'Open sessions only'}
+            </span>
+            <button
+              className={`global-search-history-btn${historyMode ? ' active' : ''}`}
+              style={historyMode ? undefined : { background: accentColor }}
+              onClick={() => { setHistoryMode((v) => !v); inputRef.current?.focus() }}
+              title="Also search every Claude conversation on this Mac, including closed ones and other identities"
+            >
+              {historyMode ? 'Open sessions only' : 'Search all history'}
+            </button>
+          </div>
+        )}
       </div>
     </div>
   )

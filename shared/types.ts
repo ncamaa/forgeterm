@@ -193,6 +193,10 @@ export interface SavedSession {
   nameLocked?: boolean
   /** Set on a baton successor: the run and session it continues. */
   batonFrom?: import('./baton').BatonLink
+  /** Epoch ms the session was first created (kept across restores). */
+  startedAt?: number
+  /** Epoch ms of the last keystroke written into the session. */
+  lastInputAt?: number
 }
 
 // Resolved Claude launch settings for a project (precedence: project -> workspace -> default).
@@ -265,6 +269,68 @@ export interface TranscriptMatch {
 export interface TranscriptSearchResult {
   id: string
   matches: TranscriptMatch[]
+}
+
+/** A line of a shell session's recent output that matched (sessions in other windows). */
+export interface ShellLineMatch {
+  preview: string
+  col: number
+  matchLength: number
+  line: number
+}
+
+/**
+ * One conversation / session with matches, from the main process. `live` = a
+ * session open in some ForgeTerm window; `history` = a Claude transcript on disk
+ * that no open session holds.
+ */
+export interface SearchHitGroup {
+  /** Unique across both sources: `live:<projectPath>:<sessionId>` or `hist:<conversationId>`. */
+  key: string
+  source: 'live' | 'history'
+  projectPath: string
+  projectName: string
+  title: string
+  isClaude: boolean
+  conversationId?: string
+  /** Live only: the session id inside its window, and whether that is the asking window. */
+  sessionId?: string
+  isCurrentWindow?: boolean
+  /** History only: the transcript file. */
+  transcriptPath?: string
+  matches: TranscriptMatch[]
+  shellMatches?: ShellLineMatch[]
+  /** Newest match / activity time, epoch ms (0 when unknown). */
+  recency: number
+}
+
+export interface HistorySearchBatch {
+  token: string
+  groups: SearchHitGroup[]
+  done: boolean
+  /** Transcripts looked at so far / in total. */
+  scanned: number
+  total: number
+  /** True when the scan stopped at the result cap. */
+  capped?: boolean
+}
+
+/** Where a clicked search result should take you. */
+export type SearchOpenTarget =
+  | { source: 'live'; projectPath: string; sessionId: string }
+  | { source: 'history'; projectPath: string; conversationId: string; transcriptPath?: string; title: string }
+
+export interface SessionTimes {
+  startedAt?: number
+  lastInteractionAt?: number
+}
+
+/** Outcome of checking a conversation id before `claude --resume` (see prepareClaudeResume). */
+export interface ResumeResolution {
+  /** The id to resume, or null to start a fresh Claude. */
+  conversationId: string | null
+  /** Set when the wanted id was not usable and a fallback was chosen. */
+  notice?: string
 }
 
 export interface DashboardSession {
@@ -393,12 +459,14 @@ export interface PendingSessionStart {
   idle?: boolean
   /** Handed back to main with the new session id, so `ft start` can return it. */
   token?: string
+  /** Resume this conversation with this Claude CLI (a clicked search result). */
+  resume?: { conversationId: string; cliName: string }
 }
 
 export interface ForgeTermAPI {
   // `info` re-seeds a restored session's title / summary / activity timeline in main,
   // so the next persist does not write the session back without it.
-  createSession: (name: string, command?: string, idle?: boolean, nameLocked?: boolean, info?: SessionContext, batonFrom?: import('./baton').BatonLink, startToken?: string) => Promise<string>
+  createSession: (name: string, command?: string, idle?: boolean, nameLocked?: boolean, info?: SessionContext, batonFrom?: import('./baton').BatonLink, startToken?: string, times?: { startedAt?: number; lastInputAt?: number }) => Promise<string>
   killSession: (id: string) => Promise<void>
   restartSession: (id: string) => Promise<string>
   writeToSession: (id: string, data: string) => void
@@ -418,6 +486,10 @@ export interface ForgeTermAPI {
   createAndOpenConfig: () => Promise<void>
   saveConfig: (config: ForgeTermConfig) => Promise<void>
   onOpenThemeEditor: (callback: () => void) => () => void
+  /** View > Usage menu item. */
+  onOpenUsage: (callback: () => void) => () => void
+  /** Plan usage for every Claude identity on this Mac (fetched in main, no tokens). */
+  getClaudeUsage: () => Promise<import('./claudeUsage').ClaudeIdentityUsage[]>
   onOpenProjectSettings: (callback: () => void) => () => void
   onOpenProjectSwitcher: (callback: () => void) => () => void
   onReopenLastClosed: (callback: () => void) => () => void
@@ -446,6 +518,17 @@ export interface ForgeTermAPI {
   searchSessionHistory: (filter: SessionHistoryFilter) => Promise<HistoricalSession[]>
   deleteOldSessions: (maxAgeDays: number) => Promise<number>
   searchTranscripts: (targets: TranscriptSearchTarget[], query: string, perTargetLimit?: number) => Promise<TranscriptSearchResult[]>
+  /** Search every session open in any window (Claude transcripts + other windows' shells). */
+  searchActiveSessions: (query: string, perTargetLimit?: number) => Promise<SearchHitGroup[]>
+  /** Scan every Claude transcript on the machine; results arrive via onHistorySearchBatch. */
+  startHistorySearch: (token: string, query: string, perTargetLimit?: number) => void
+  cancelHistorySearch: (token: string) => void
+  onHistorySearchBatch: (callback: (batch: HistorySearchBatch) => void) => () => void
+  /** Go to a search result: focus its live session, or open its project and resume it. */
+  openSearchResult: (target: SearchOpenTarget) => Promise<{ ok: boolean; cliName?: string; error?: string }>
+  getSessionTimes: (sessionId: string) => Promise<SessionTimes>
+  /** Validate a conversation id for `--resume` in this window's project (validate-then-fallback). */
+  resolveResume: (conversationId: string, exclude?: string[]) => Promise<ResumeResolution>
   getDashboardState: () => Promise<DashboardState>
   openDashboard: () => Promise<void>
   getUiPrefs: () => Promise<UiPrefs>

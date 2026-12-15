@@ -1,6 +1,7 @@
 import { useState, useRef, useEffect, useCallback } from 'react'
 import { useSessionStore, SESSION_DRAG_TYPE, type Session } from '../store/sessionStore'
-import type { CliStatus, ClaudeLaunch } from '../../shared/types'
+import type { CliStatus, ClaudeLaunch, SessionTimes } from '../../shared/types'
+import { formatShortDateTime } from '../../shared/formatDate'
 import { PeerNameBadge } from './PeerNameBadge'
 import { ClaudeSessionBadge } from './ClaudeSessionBadge'
 import { claudeIdentities, identityShortName } from '../../shared/claudeCli'
@@ -62,6 +63,8 @@ export function Sidebar({
 }: SidebarProps) {
   const { sessions, activeSessionId, setActive, removeSession, renameRequestId, clearRenameRequest, identityBadges } = useSessionStore()
   const [menu, setMenu] = useState<MenuState | null>(null)
+  // Started / last interaction of the session whose menu is open, read when it opens.
+  const [menuTimes, setMenuTimes] = useState<{ sessionId: string; times: SessionTimes } | null>(null)
   const [editingId, setEditingId] = useState<string | null>(null)
   const [editName, setEditName] = useState('')
   const [repoUrl, setRepoUrl] = useState<string | null | undefined>(undefined)
@@ -92,6 +95,16 @@ export function Sidebar({
   useEffect(() => {
     window.forgeterm.getRepoUrl().then(setRepoUrl)
   }, [])
+
+  useEffect(() => {
+    if (!menu) return
+    const sessionId = menu.sessionId
+    let cancelled = false
+    window.forgeterm.getSessionTimes(sessionId).then((times) => {
+      if (!cancelled) setMenuTimes({ sessionId, times })
+    }).catch(() => {})
+    return () => { cancelled = true }
+  }, [menu?.sessionId])
 
   useEffect(() => {
     const handleClick = () => setMenu(null)
@@ -618,6 +631,20 @@ export function Sidebar({
           style={{ top: menu.y, left: menu.x }}
           onClick={(e) => e.stopPropagation()}
         >
+          {(() => {
+            const times = menuTimes?.sessionId === menu.sessionId ? menuTimes.times : null
+            return (
+              <div className="context-menu-times">
+                <div className="context-menu-time" data-testid="session-started">
+                  Started {times?.startedAt ? formatShortDateTime(times.startedAt) : '…'}
+                </div>
+                <div className="context-menu-time" data-testid="session-last-interaction">
+                  Last interaction {times ? (times.lastInteractionAt ? formatShortDateTime(times.lastInteractionAt) : 'none yet') : '…'}
+                </div>
+              </div>
+            )
+          })()}
+          <div className="context-menu-divider" />
           <div className="context-menu-item" onClick={() => {
             const id = menu.sessionId
             setMenu(null)

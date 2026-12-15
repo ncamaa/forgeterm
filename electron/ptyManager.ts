@@ -28,6 +28,11 @@ interface PtySession {
   batonTo?: BatonLink
   // Epoch ms of the last keystroke written, so auto-baton can tell an untouched session.
   lastInputAt?: number
+  // When the session was first created; survives restores (unlike createdAt).
+  startedAt: number
+  // Last keystroke time carried over from before a restore. Kept apart from
+  // lastInputAt so auto-baton still treats a restored session as untouched.
+  restoredInputAt?: number
   // Raw recent PTY output (bounded), for `ft read` on non-Claude sessions.
   scrollback?: string
 }
@@ -39,6 +44,8 @@ interface CreateSessionOptions {
   idle?: boolean
   nameLocked?: boolean
   socketPath?: string
+  startedAt?: number
+  lastInputAt?: number
   onData: (id: string, data: string) => void
   onExit: (id: string, exitCode: number) => void
 }
@@ -104,6 +111,8 @@ export class PtyManager {
         running: false,
         createdAt: Date.now(),
         nameLocked: options.nameLocked,
+        startedAt: options.startedAt ?? Date.now(),
+        restoredInputAt: options.lastInputAt,
       })
       return id
     }
@@ -151,6 +160,8 @@ export class PtyManager {
       running: true,
       createdAt: Date.now(),
       nameLocked: options.nameLocked,
+      startedAt: options.startedAt ?? Date.now(),
+      restoredInputAt: options.lastInputAt,
     })
 
     return id
@@ -364,7 +375,7 @@ export class PtyManager {
     return () => { this.extraExitListeners.get(id)?.delete(listener) }
   }
 
-  getAllSessions(): Array<{ id: string; name: string; command?: string; running: boolean; pid: number | null; info?: SessionContext; conversationId?: string; createdAt: number; nameLocked?: boolean; batonFrom?: BatonLink }> {
+  getAllSessions(): Array<{ id: string; name: string; command?: string; running: boolean; pid: number | null; info?: SessionContext; conversationId?: string; createdAt: number; nameLocked?: boolean; batonFrom?: BatonLink; startedAt: number; lastInputAt?: number }> {
     return Array.from(this.sessions.values()).map(s => ({
       id: s.id,
       name: s.name,
@@ -376,6 +387,8 @@ export class PtyManager {
       createdAt: s.createdAt,
       nameLocked: s.nameLocked,
       batonFrom: s.batonFrom,
+      startedAt: s.startedAt,
+      lastInputAt: Math.max(s.lastInputAt ?? 0, s.restoredInputAt ?? 0) || undefined,
     }))
   }
 }

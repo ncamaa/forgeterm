@@ -5,18 +5,19 @@ import fs from 'node:fs'
 import { execSync, execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { PtyManager } from './ptyManager'
-import type { ForgeTermConfig, RecentProject, Workspace, WorkspaceTheme, ImportResult, FavoriteTheme, DetectedEditor, UpdateInfo, SessionTemplate, SessionStatusReport, SavedSession, SavedWindowState, SessionContext, SessionActivityStatus, HistoricalSession, SessionHistoryFilter, DashboardState, DashboardProject, DashboardSession, DashboardWorkspace, TranscriptSearchTarget } from '../shared/types'
+import type { ForgeTermConfig, RecentProject, Workspace, WorkspaceTheme, ImportResult, FavoriteTheme, DetectedEditor, UpdateInfo, SessionTemplate, SessionStatusReport, SavedSession, SavedWindowState, SessionContext, SessionActivityStatus, HistoricalSession, SessionHistoryFilter, DashboardState, DashboardProject, DashboardSession, DashboardWorkspace, TranscriptSearchTarget, SearchHitGroup, ShellLineMatch, SearchOpenTarget, HistorySearchBatch } from '../shared/types'
 import { parseCliList, sessionIdentity, claudeIdentities } from '../shared/claudeCli'
-import { searchTranscripts, conversationTranscriptExists, findLatestConversationId, liveTranscriptPath, latestTranscriptStats, resolveTranscriptPath, readTranscriptTurns } from './claudeTranscript'
+import { searchTranscripts, conversationTranscriptExists, findLatestConversationId, liveTranscriptPath, latestTranscriptStats, resolveTranscriptPath, readTranscriptTurns, scanAllTranscripts, transcriptConfigDirNames, transcriptTimeBounds, type HistoryScanHit } from './claudeTranscript'
 import { DEFAULT_CONTEXT_WINDOW, BATON_TIMEOUT_MS, AUTO_BATON_DEFAULT_THRESHOLD, AUTO_BATON_DEFAULT_IDLE_MINUTES, contextPercentOf, nextBatonTitle, batonMessage, type SessionBatonState, type BatonLink } from '../shared/baton'
 import { readLiveClaudeSessions, rereadLiveClaudeSession, liveSessionByConversation, liveSessionByAncestry, type LiveClaudeSession } from './claudePeerNames'
-import { identityKeyFromConfigDir, type ClaudeSessionInfo, type ClaudeIdentityBadgeOverrides } from '../shared/claudeBadge'
+import { identityKeyFromConfigDir, identityKeyFromCli, type ClaudeSessionInfo, type ClaudeIdentityBadgeOverrides } from '../shared/claudeBadge'
 import crypto from 'node:crypto'
 import { Terminal as HeadlessTerminal } from '@xterm/headless'
 import { UpdateManager } from './updater'
 import { NotificationServer, getSocketPath, type CommandHandler } from './notificationServer'
 import { isFinderIntegrationInstalled, installFinderIntegration, uninstallFinderIntegration } from './finderIntegration'
 import { RemoteServer } from './remoteServer'
+import { getAllClaudeUsage } from './claudeUsage'
 import type { RemoteStatus } from './remoteServer'
 import { generateWindowTheme, getTerminalTheme, PRESET_THEMES, TERMINAL_THEMES, getTerminalThemeNames } from '../src/themes'
 
@@ -28,6 +29,24 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url))
 // socket path is capped at 104 bytes. FORGETERM_CDP_PORT moves the DevTools port.
 if (process.env.FORGETERM_USER_DATA_DIR) {
   app.setPath('userData', path.resolve(process.env.FORGETERM_USER_DATA_DIR))
+}
+
+// Test-only: FORGETERM_TEST_NO_FOCUS=1 keeps an automated test instance from ever
+// taking focus from the person at the keyboard. Windows are created hidden, the
+// app never activates (no Dock icon, no menu-bar tray), and every focus / show /
+// app-activate call becomes a no-op. Project windows are still shown inactive so
+// the renderer paints, but fully transparent and click-through.
+const TEST_NO_FOCUS = process.env.FORGETERM_TEST_NO_FOCUS === '1'
+if (TEST_NO_FOCUS) {
+  app.focus = () => {}
+  BrowserWindow.prototype.focus = function () {}
+  BrowserWindow.prototype.show = function () {}
+  BrowserWindow.prototype.moveTop = function () {}
+  app.on('browser-window-created', (_e, win) => {
+    win.setOpacity(0)
+    win.setIgnoreMouseEvents(true)
+  })
+  if (process.platform === 'darwin') app.whenReady().then(() => app.setActivationPolicy('accessory'))
 }
 
 // Enable Chrome DevTools Protocol for external automation (e.g. Playwright)
@@ -291,6 +310,7 @@ function buildCliHandlers(): Map<string, CommandHandler> {
     const win = findWindowForProject(projectPath)
     if (win && !win.isDestroyed()) {
       const state = windowStates.get(win.id)
+      if (state) recordReplacedConversation(state, sessionId, conversationId)
       state?.ptyManager.setConversationId(sessionId, conversationId)
       win.webContents.send('session:conversation-updated', sessionId, conversationId)
       schedulePersist(win.id)
@@ -804,13 +824,29 @@ function saveHistory(projectPath: string, sessions: HistoricalSession[]) {
   fs.writeFileSync(getHistoryPath(projectPath), JSON.stringify(sessions, null, 2), 'utf-8')
 }
 
-function appendToHistory(projectPath: string, session: HistoricalSession) {
+// Plain PTY ids ("session-3") restart at 1 in every window, so they are not a
+// history key: two different closed sessions would overwrite each other.
+const PLAIN_SESSION_ID_RE = /^session-\d+$/
+
+// `startedAt` survives a window close + restore (createdAt does not), so a shell
+// restored across app restarts keeps one history entry instead of one per restart.
+function appendToHistory(projectPath: string, session: HistoricalSession, startedAt?: number) {
+  // A Claude id with no transcript and nothing else to show (a session nobody
+  // typed into) cannot be resumed or recognized; leave it out.
+  if (session.conversationId && !session.info && !conversationTranscriptExists(session.conversationId, projectPath)) return
+  const entry: HistoricalSession = PLAIN_SESSION_ID_RE.test(session.id)
+    ? { ...session, id: `${session.id}-${startedAt ?? session.createdAt}` }
+    : session
   const history = loadHistory(projectPath)
-  const existing = history.findIndex(h => h.id === session.id)
+  // One entry per conversation; otherwise one per (id, createdAt).
+  const existing = entry.conversationId
+    ? history.findIndex(h => h.conversationId === entry.conversationId)
+    : history.findIndex(h => h.id === entry.id)
   if (existing >= 0) {
-    history[existing] = session
+    const prev = history[existing]
+    history[existing] = { ...entry, createdAt: Math.min(prev.createdAt ?? entry.createdAt, entry.createdAt) }
   } else {
-    history.push(session)
+    history.push(entry)
   }
   saveHistory(projectPath, history)
 }
@@ -1381,25 +1417,30 @@ const RESUME_ARG_RE = /--resume\s+([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{
 // `claude --resume <dead id>` just errors with "No conversation found". Falls
 // back to the newest transcript in the project, then to a fresh Claude, and
 // prints a one-line notice in the terminal saying which fallback was used.
+// The validate-then-fallback rule shared by every resume path: the wanted id if
+// its transcript exists in this project, else the project's newest conversation
+// not in `others`, else null (start a fresh Claude), with a notice saying which.
+function resolveResumeTarget(wanted: string, projectPath: string, others: Set<string>): { resolved: string | null; notice: string | null } {
+  if (conversationTranscriptExists(wanted, projectPath)) return { resolved: wanted, notice: null }
+  const resolved = findLatestConversationId(projectPath, others)
+  const notice = resolved
+    ? `Saved conversation ${wanted.slice(0, 8)} was not found, resuming the latest conversation in this project (${resolved.slice(0, 8)}).`
+    : `Saved conversation ${wanted.slice(0, 8)} was not found and this project has no other conversation, starting a fresh Claude session.`
+  return { resolved, notice }
+}
+
 function prepareClaudeResume(state: WindowState, win: BrowserWindow, sessionId: string) {
   const session = state.ptyManager.getSession(sessionId)
   if (!session?.command || !state.projectPath) return
   const match = session.command.match(RESUME_ARG_RE)
   if (!match) return
   const wanted = session.conversationId || match[1]
-  let resolved: string | null = wanted
-  let notice: string | null = null
-  if (!conversationTranscriptExists(wanted, state.projectPath)) {
-    const others = new Set(
-      state.ptyManager.getAllSessions()
-        .filter(s => s.id !== sessionId && s.conversationId)
-        .map(s => s.conversationId as string),
-    )
-    resolved = findLatestConversationId(state.projectPath, others)
-    notice = resolved
-      ? `Saved conversation ${wanted.slice(0, 8)} was not found, resuming the latest conversation in this project (${resolved.slice(0, 8)}).`
-      : `Saved conversation ${wanted.slice(0, 8)} was not found and this project has no other conversation, starting a fresh Claude session.`
-  }
+  const others = new Set(
+    state.ptyManager.getAllSessions()
+      .filter(s => s.id !== sessionId && s.conversationId)
+      .map(s => s.conversationId as string),
+  )
+  const { resolved, notice } = resolveResumeTarget(wanted, state.projectPath, others)
   if (resolved === match[1] && !notice) return
   session.command = resolved
     ? session.command.replace(RESUME_ARG_RE, `--resume ${resolved}`)
@@ -1441,6 +1482,8 @@ function saveWindowSessionState(state: WindowState) {
     order: index,
     nameLocked: s.nameLocked,
     batonFrom: s.batonFrom,
+    startedAt: s.startedAt,
+    lastInputAt: s.lastInputAt,
   }))
 
   const activeSession = sessions.find(s => s.id === state.activeSessionId)
@@ -1813,6 +1856,26 @@ function cancelBaton(projectPath: string, sessionId: string): void {
   sendBatonState(projectPath, sessionId, null)
 }
 
+// A session moving to a new Claude conversation (/clear, /resume, re-running
+// claude) would otherwise lose the old one: keep it as its own history entry.
+function recordReplacedConversation(state: WindowState, sessionId: string, nextId: string): void {
+  const session = state.ptyManager.getSession(sessionId)
+  const old = session?.conversationId
+  if (!session || !old || old === nextId || !state.projectPath) return
+  if (!conversationTranscriptExists(old, state.projectPath)) return
+  appendToHistory(state.projectPath, {
+    id: `${session.id}-${old.slice(0, 8)}`,
+    name: session.name,
+    command: session.command,
+    projectPath: state.projectPath,
+    workspace: getWorkspaceForProject(state.projectPath),
+    createdAt: session.createdAt,
+    endedAt: Date.now(),
+    info: session.info,
+    conversationId: old,
+  })
+}
+
 // History entry for a session being closed (Cmd+W, `ft close`).
 function recordClosedSession(state: WindowState, sessionId: string): void {
   const session = state.ptyManager.getSession(sessionId)
@@ -1829,7 +1892,7 @@ function recordClosedSession(state: WindowState, sessionId: string): void {
     conversationId: session.conversationId,
     batonFrom: session.batonFrom,
     batonTo: session.batonTo,
-  })
+  }, session.startedAt)
 }
 
 function projectLabel(projectPath: string): string {
@@ -2529,6 +2592,24 @@ function watchConfig(win: BrowserWindow, projectPath: string) {
   }
 }
 
+// Raise a project window AND activate one specific session inside it (Control
+// Panel rows, search results).
+function focusSessionInProject(projectPath: string, sessionId: string): boolean {
+  const win = focusOrCreateWindow(projectPath)
+  if (!win || win.isDestroyed()) return false
+  raiseWindow(win)
+  // A window created just now is still loading; wait for its renderer before
+  // asking it to switch sessions, otherwise the message lands nowhere.
+  if (win.webContents.isLoading()) {
+    win.webContents.once('did-finish-load', () => {
+      win.webContents.send('notification:focus-session', sessionId)
+    })
+  } else {
+    win.webContents.send('notification:focus-session', sessionId)
+  }
+  return true
+}
+
 function findWindowForProject(projectPath: string): BrowserWindow | null {
   for (const [winId, state] of windowStates) {
     if (state.projectPath === projectPath) {
@@ -2595,6 +2676,7 @@ function createDashboardWindow() {
     minWidth: 620,
     minHeight: 420,
     title: 'ForgeTerm Control Panel',
+    show: !TEST_NO_FOCUS,
     titleBarStyle: 'hiddenInset',
     trafficLightPosition: { x: 12, y: 12 },
     webPreferences: {
@@ -2654,6 +2736,7 @@ function createProjectWindow(projectPath: string | null) {
     width: 1200,
     height: 800,
     title: folderName,
+    show: !TEST_NO_FOCUS,
     titleBarStyle: 'hiddenInset',
     trafficLightPosition: { x: 12, y: 12 },
     webPreferences: {
@@ -2663,6 +2746,7 @@ function createProjectWindow(projectPath: string | null) {
     },
   })
 
+  if (TEST_NO_FOCUS) win.showInactive()
   const ptyManager = new PtyManager()
   const configWatcher = projectPath ? watchConfig(win, projectPath) : undefined
 
@@ -2689,7 +2773,7 @@ function createProjectWindow(projectPath: string | null) {
             endedAt: Date.now(),
             info: session.info,
             conversationId: session.conversationId,
-          })
+          }, session.startedAt)
         }
       }
       saveWindowSessionState(state)
@@ -3132,8 +3216,209 @@ function updateDockBadge() {
   }
 }
 
+// --- Cmd+Shift+F search across windows and all Claude history ---
+
+// eslint-disable-next-line no-control-regex
+const ANSI_RE = /\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[PX^_][^\x1b]*\x1b\\|\x1b[@-Z\\-_]|[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g
+
+// Escape sequences out, then backspaces applied (zsh's line editor echoes "e\becho"
+// while typing, which stripping alone would show as "eecho"), then other controls out.
+function cleanShellLine(s: string): string {
+  let out = ''
+  for (const ch of s.replace(ANSI_RE_NO_BS, '')) out = ch === '\b' ? out.slice(0, -1) : out + ch
+  return out.replace(ANSI_RE, '')
+}
+// eslint-disable-next-line no-control-regex
+const ANSI_RE_NO_BS = /\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[PX^_][^\x1b]*\x1b\\|\x1b[@-Z\\-_]/g
+
+// Matching lines of a shell session's recent raw output, newest first. A line
+// redrawn with \r keeps only its last non-empty version.
+function searchShellOutput(raw: string, query: string, limit: number): ShellLineMatch[] {
+  const needle = query.toLowerCase()
+  const lines = raw.split('\n')
+  const out: ShellLineMatch[] = []
+  for (let i = lines.length - 1; i >= 0 && out.length < limit; i--) {
+    const parts = lines[i].split('\r').map(cleanShellLine)
+    const text = [...parts].reverse().find((p) => p.trim()) ?? ''
+    const idx = text.toLowerCase().indexOf(needle)
+    if (idx === -1) continue
+    const start = Math.max(0, idx - 60)
+    out.push({ preview: text.slice(start, idx + needle.length + 300), col: idx - start, matchLength: needle.length, line: i })
+  }
+  return out
+}
+
+/** Every session open in any project window, Claude transcripts and shells alike. */
+async function searchActiveSessions(senderWinId: number, query: string, limit: number): Promise<SearchHitGroup[]> {
+  const q = query.trim()
+  if (!q) return []
+  const groups: SearchHitGroup[] = []
+  const targets: TranscriptSearchTarget[] = []
+  const byKey = new Map<string, SearchHitGroup>()
+  for (const { win, state } of openProjectWindows()) {
+    const projectName = projectDisplayName(state.projectPath)
+    for (const s of state.ptyManager.getAllSessions()) {
+      const key = `live:${state.projectPath}:${s.id}`
+      const base: SearchHitGroup = {
+        key, source: 'live', projectPath: state.projectPath, projectName, title: s.name,
+        isClaude: !!s.conversationId, conversationId: s.conversationId, sessionId: s.id,
+        isCurrentWindow: win.id === senderWinId, matches: [], recency: s.lastInputAt ?? 0,
+      }
+      if (s.conversationId) {
+        targets.push({ id: key, conversationId: s.conversationId, projectPath: state.projectPath })
+        byKey.set(key, base)
+      } else if (win.id !== senderWinId) {
+        // The asking window searches its own shells' xterm buffers (reveal-able).
+        const shellMatches = searchShellOutput(state.ptyManager.getScrollback(s.id), q, limit)
+        if (shellMatches.length) groups.push({ ...base, shellMatches })
+      }
+    }
+  }
+  for (const r of await searchTranscripts(targets, q, limit)) {
+    const g = byKey.get(r.id)
+    if (!g) continue
+    const newest = Math.max(0, ...r.matches.map((m) => m.timestamp ?? 0))
+    groups.push({ ...g, matches: r.matches, recency: Math.max(g.recency, newest) })
+  }
+  return groups.sort((a, b) => b.recency - a.recency)
+}
+
+function liveConversationIds(): Set<string> {
+  const ids = new Set<string>()
+  for (const { state } of openProjectWindows()) {
+    for (const s of state.ptyManager.getAllSessions()) if (s.conversationId) ids.add(s.conversationId)
+  }
+  return ids
+}
+
+function findLiveConversation(conversationId: string): { projectPath: string; sessionId: string } | null {
+  for (const { state } of openProjectWindows()) {
+    const s = state.ptyManager.getAllSessions().find((x) => x.conversationId === conversationId)
+    if (s) return { projectPath: state.projectPath, sessionId: s.id }
+  }
+  return null
+}
+
+// conversationId -> the ForgeTerm session that ran it (newest history entry,
+// then saved-but-closed windows), for titles, projects and the CLI identity.
+function forgeTermConversationIndex(): Map<string, { name: string; projectPath: string; command?: string; at: number }> {
+  const index = new Map<string, { name: string; projectPath: string; command?: string; at: number }>()
+  const put = (id: string | undefined, v: { name: string; projectPath: string; command?: string; at: number }) => {
+    if (!id) return
+    const prev = index.get(id)
+    if (!prev || v.at >= prev.at) index.set(id, v)
+  }
+  try {
+    const dir = getHistoryDir()
+    for (const file of fs.readdirSync(dir).filter((f) => f.endsWith('.json'))) {
+      try {
+        const sessions: HistoricalSession[] = JSON.parse(fs.readFileSync(path.join(dir, file), 'utf-8'))
+        for (const h of sessions) put(h.conversationId, { name: h.name, projectPath: h.projectPath, command: h.command, at: h.endedAt ?? h.createdAt ?? 0 })
+      } catch { /* one bad file */ }
+    }
+  } catch { /* no history dir */ }
+  for (const w of loadSavedSessions()) {
+    for (const s of w.sessions) put(s.claudeSessionId, { name: s.name, projectPath: w.projectPath, command: s.command, at: w.savedAt })
+  }
+  return index
+}
+
+const HISTORY_MAX_HITS = 80
+const HISTORY_TITLE_MAX = 80
+// Active full-history scan per renderer (webContents id -> token). A new start or
+// a cancel replaces / drops the token, and the running scan stops at its next check.
+const historyScans = new Map<number, string>()
+
+function historyGroup(hit: HistoryScanHit, known: ReturnType<typeof forgeTermConversationIndex>): SearchHitGroup {
+  const ft = known.get(hit.conversationId)
+  const projectPath = ft?.projectPath || hit.cwd || ''
+  const prompt = hit.firstPrompt && hit.firstPrompt.length > HISTORY_TITLE_MAX ? `${hit.firstPrompt.slice(0, HISTORY_TITLE_MAX - 1)}…` : hit.firstPrompt
+  return {
+    key: `hist:${hit.conversationId}`,
+    source: 'history',
+    projectPath,
+    projectName: projectPath ? projectDisplayName(projectPath) : 'Unknown project',
+    title: ft?.name || hit.claudeTitle || prompt || 'Untitled conversation',
+    isClaude: true,
+    conversationId: hit.conversationId,
+    transcriptPath: hit.transcriptPath,
+    matches: hit.matches,
+    recency: Math.max(0, ...hit.matches.map((m) => m.timestamp ?? 0)) || hit.mtimeMs,
+  }
+}
+
+function startHistorySearch(wc: Electron.WebContents, token: string, query: string, limit: number): void {
+  historyScans.set(wc.id, token)
+  wc.once('destroyed', () => { if (historyScans.get(wc.id) === token) historyScans.delete(wc.id) })
+  const isCancelled = () => wc.isDestroyed() || historyScans.get(wc.id) !== token
+  const send = (batch: Omit<HistorySearchBatch, 'token'>) => {
+    if (!isCancelled()) wc.send('search:history-batch', { token, ...batch } satisfies HistorySearchBatch)
+  }
+  const known = forgeTermConversationIndex()
+  let lastProgress = 0
+  void scanAllTranscripts(query, {
+    perTargetLimit: limit,
+    maxHits: HISTORY_MAX_HITS,
+    exclude: liveConversationIds(),
+    isCancelled,
+    onHits: (hits, scanned, total) => {
+      // Progress-only batches at most every 250ms; hits go out at once.
+      if (hits.length === 0 && Date.now() - lastProgress < 250) return
+      lastProgress = Date.now()
+      send({ groups: hits.map((h) => historyGroup(h, known)), done: false, scanned, total })
+    },
+  }).then(({ scanned, total, capped }) => {
+    send({ groups: [], done: true, scanned, total, capped })
+    if (historyScans.get(wc.id) === token) historyScans.delete(wc.id)
+  }).catch(() => {
+    send({ groups: [], done: true, scanned: 0, total: 0 })
+  })
+}
+
+// Which Claude CLI resumes a historical conversation: the one its ForgeTerm
+// session ran, else the identity whose config dir holds the transcript, mapped
+// onto the project's own CLIs (claudeCliName / claudeCliAlternates) first, then
+// the `claude-<identity>` wrapper convention.
+function resumeCliForConversation(conversationId: string, transcriptPath: string | null, projectPath: string): string {
+  const launch = resolveClaudeLaunch(projectPath)
+  const first = forgeTermConversationIndex().get(conversationId)?.command?.trim().split(/\s+/)[0]
+  if (first && /^claude(-[\w.-]+)?$/.test(first)) return first
+  const keys = transcriptPath ? transcriptConfigDirNames(transcriptPath).map(identityKeyFromConfigDir) : []
+  if (keys.length === 0) return launch.cliName
+  const own = claudeIdentities(launch).find((cli) => keys.includes(identityKeyFromCli(cli)))
+  if (own) return own
+  return keys.includes('default') ? 'claude' : `claude-${keys[0]}`
+}
+
+function openSearchResult(target: SearchOpenTarget): { ok: boolean; cliName?: string; error?: string } {
+  if (target?.source === 'live') {
+    return { ok: focusSessionInProject(target.projectPath, target.sessionId) }
+  }
+  if (target?.source !== 'history' || !target.conversationId) return { ok: false, error: 'Bad target' }
+  // Opened somewhere since the search ran: go there instead of a second copy.
+  const live = findLiveConversation(target.conversationId)
+  if (live) return { ok: focusSessionInProject(live.projectPath, live.sessionId) }
+  const projectPath = target.projectPath
+  try {
+    if (!projectPath || !fs.statSync(projectPath).isDirectory()) return { ok: false, error: 'Project folder not found' }
+  } catch {
+    return { ok: false, error: 'Project folder not found' }
+  }
+  const transcriptPath = target.transcriptPath && target.transcriptPath.endsWith(`${target.conversationId}.jsonl`)
+    ? target.transcriptPath
+    : resolveTranscriptPath(target.conversationId, projectPath)
+  const cliName = resumeCliForConversation(target.conversationId, transcriptPath, projectPath)
+  const existed = !!findWindowForProject(projectPath)
+  const queue = pendingStarts.get(projectPath) ?? []
+  queue.push({ name: target.title || 'Claude', resume: { conversationId: target.conversationId, cliName } })
+  pendingStarts.set(projectPath, queue)
+  const win = focusOrCreateWindow(projectPath)
+  if (existed && !win.isDestroyed()) win.webContents.send('cli:flush-pending-starts')
+  return { ok: true, cliName }
+}
+
 function setupIpcHandlers() {
-  ipcMain.handle('session:create', (event, name: string, command?: string, idle?: boolean, nameLocked?: boolean, info?: SessionContext, batonFrom?: BatonLink, startToken?: string) => {
+  ipcMain.handle('session:create', (event, name: string, command?: string, idle?: boolean, nameLocked?: boolean, info?: SessionContext, batonFrom?: BatonLink, startToken?: string, times?: { startedAt?: number; lastInputAt?: number }) => {
     const state = getStateForEvent(event)
     if (!state) return null
 
@@ -3143,6 +3428,8 @@ function setupIpcHandlers() {
       command,
       idle,
       nameLocked,
+      startedAt: typeof times?.startedAt === 'number' ? times.startedAt : undefined,
+      lastInputAt: typeof times?.lastInputAt === 'number' ? times.lastInputAt : undefined,
       cwd: state.projectPath,
       socketPath: getSocketPath(),
       onData: (sessionId, data) => {
@@ -3369,6 +3656,7 @@ function setupIpcHandlers() {
   })
 
   ipcMain.handle('ui-prefs:get', () => loadUiPrefs())
+  ipcMain.handle('claude-usage:get', () => getAllClaudeUsage(loadIdentityBadgeOverrides()))
 
   ipcMain.handle('ui-prefs:set', (_event, patch: Partial<import('../shared/types').UiPrefs>) => {
     const next = { ...loadUiPrefs(), ...patch }
@@ -3380,22 +3668,7 @@ function setupIpcHandlers() {
   // halves already existed (focusOrCreateWindow + the notification click path);
   // this is what lets a panel row jump straight to the agent you clicked.
   ipcMain.handle('dashboard:focus-session', (_event, projectPath: string, sessionId: string) => {
-    const win = focusOrCreateWindow(projectPath)
-    if (!win || win.isDestroyed()) return false
-    if (win.isMinimized()) win.restore()
-    if (process.platform === 'darwin') app.focus({ steal: true })
-    win.show()
-    win.focus()
-    // A window created just now is still loading; wait for its renderer before
-    // asking it to switch sessions, otherwise the message lands nowhere.
-    if (win.webContents.isLoading()) {
-      win.webContents.once('did-finish-load', () => {
-        win.webContents.send('notification:focus-session', sessionId)
-      })
-    } else {
-      win.webContents.send('notification:focus-session', sessionId)
-    }
-    return true
+    return focusSessionInProject(projectPath, sessionId)
   })
 
   ipcMain.handle('dashboard:session-action', (_event, projectPath: string, sessionId: string, action: 'stop' | 'restart' | 'baton' | 'baton-cancel' | 'baton-force') => {
@@ -3679,6 +3952,45 @@ function setupIpcHandlers() {
 
   ipcMain.handle('transcript:search', (_event, targets: TranscriptSearchTarget[], query: string, perTargetLimit?: number) => {
     return searchTranscripts(targets ?? [], query ?? '', perTargetLimit)
+  })
+
+  ipcMain.handle('search:active', (event, query: string, perTargetLimit?: number) => {
+    const sender = BrowserWindow.fromWebContents(event.sender)
+    return searchActiveSessions(sender?.id ?? -1, query ?? '', perTargetLimit ?? 8)
+  })
+
+  ipcMain.on('search:history-start', (event, token: string, query: string, perTargetLimit?: number) => {
+    startHistorySearch(event.sender, token, query ?? '', perTargetLimit ?? 8)
+  })
+
+  ipcMain.on('search:history-cancel', (event, token: string) => {
+    if (historyScans.get(event.sender.id) === token) historyScans.delete(event.sender.id)
+  })
+
+  ipcMain.handle('search:open', (_event, target: SearchOpenTarget) => openSearchResult(target))
+
+  ipcMain.handle('session:times', (event, sessionId: string) => {
+    const state = getStateForEvent(event)
+    const s = state?.ptyManager.getAllSessions().find((x) => x.id === sessionId)
+    if (!state || !s) return {}
+    const file = s.conversationId ? resolveTranscriptPath(s.conversationId, state.projectPath) : null
+    const bounds = file ? transcriptTimeBounds(file) : {}
+    // A restored or resumed Claude session started when its conversation did.
+    const startedAt = Math.min(s.startedAt, bounds.first ?? Infinity)
+    const lastInteractionAt = Math.max(s.lastInputAt ?? 0, bounds.last ?? 0) || undefined
+    return { startedAt, lastInteractionAt }
+  })
+
+  ipcMain.handle('claude:resolve-resume', (event, conversationId: string, exclude?: string[]) => {
+    const state = getStateForEvent(event)
+    if (!state?.projectPath || !conversationId) return { conversationId: conversationId || null }
+    const others = new Set<string>([
+      ...(Array.isArray(exclude) ? exclude : []),
+      ...state.ptyManager.getAllSessions().map((s) => s.conversationId).filter((id): id is string => !!id),
+    ])
+    others.delete(conversationId)
+    const { resolved, notice } = resolveResumeTarget(conversationId, state.projectPath, others)
+    return { conversationId: resolved, notice: notice ?? undefined }
   })
 
   ipcMain.handle('import:vscode-projects', async () => {
@@ -4448,6 +4760,18 @@ function buildMenu() {
             if (win) win.webContents.send('menu:open-theme-editor')
           },
         },
+        {
+          label: 'Usage',
+          click: (_item, focused) => {
+            // Project windows render the panel; fall back to one when the
+            // focused window is the Control Panel or nothing is focused.
+            const isProject = (w: Electron.BaseWindow | undefined | null): w is BrowserWindow =>
+              !!w && !w.isDestroyed() && w instanceof BrowserWindow && windowStates.has(w.id)
+            const win = isProject(focused) ? focused
+              : BrowserWindow.getAllWindows().find((w) => isProject(w))
+            win?.webContents.send('menu:open-usage')
+          },
+        },
         { type: 'separator' },
         {
           label: 'Edit Config JSON...',
@@ -4598,7 +4922,7 @@ app.whenReady().then(() => {
   })
   buildMenu()
   setupIpcHandlers()
-  createTray()
+  if (!TEST_NO_FOCUS) createTray()
   refreshClaudeActivityHookScript()
   void notificationServer.start()
 

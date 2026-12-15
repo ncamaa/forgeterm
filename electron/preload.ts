@@ -1,9 +1,9 @@
 import { ipcRenderer, contextBridge } from 'electron'
-import type { ForgeTermAPI, CliStatus, UpdateInfo, RemoteStatus, SessionContext, DashboardState } from '../shared/types'
+import type { ForgeTermAPI, CliStatus, UpdateInfo, RemoteStatus, SessionContext, DashboardState, HistorySearchBatch, SearchOpenTarget } from '../shared/types'
 
 const api: ForgeTermAPI = {
-  createSession: (name: string, command?: string, idle?: boolean, nameLocked?: boolean, info?: SessionContext, batonFrom?: import('../shared/baton').BatonLink, startToken?: string) =>
-    ipcRenderer.invoke('session:create', name, command, idle, nameLocked, info, batonFrom, startToken),
+  createSession: (name: string, command?: string, idle?: boolean, nameLocked?: boolean, info?: SessionContext, batonFrom?: import('../shared/baton').BatonLink, startToken?: string, times?: { startedAt?: number; lastInputAt?: number }) =>
+    ipcRenderer.invoke('session:create', name, command, idle, nameLocked, info, batonFrom, startToken, times),
 
   killSession: (id: string) =>
     ipcRenderer.invoke('session:kill', id),
@@ -78,6 +78,14 @@ const api: ForgeTermAPI = {
     ipcRenderer.on('menu:open-theme-editor', handler)
     return () => { ipcRenderer.removeListener('menu:open-theme-editor', handler) }
   },
+
+  onOpenUsage: (callback: () => void) => {
+    const handler = () => callback()
+    ipcRenderer.on('menu:open-usage', handler)
+    return () => { ipcRenderer.removeListener('menu:open-usage', handler) }
+  },
+
+  getClaudeUsage: () => ipcRenderer.invoke('claude-usage:get'),
 
   onOpenProjectSettings: (callback: () => void) => {
     const handler = () => callback()
@@ -162,6 +170,30 @@ const api: ForgeTermAPI = {
 
   searchTranscripts: (targets: { id: string; conversationId: string; projectPath: string }[], query: string, perTargetLimit?: number) =>
     ipcRenderer.invoke('transcript:search', targets, query, perTargetLimit),
+
+  searchActiveSessions: (query: string, perTargetLimit?: number) =>
+    ipcRenderer.invoke('search:active', query, perTargetLimit),
+
+  startHistorySearch: (token: string, query: string, perTargetLimit?: number) =>
+    ipcRenderer.send('search:history-start', token, query, perTargetLimit),
+
+  cancelHistorySearch: (token: string) =>
+    ipcRenderer.send('search:history-cancel', token),
+
+  onHistorySearchBatch: (callback: (batch: HistorySearchBatch) => void) => {
+    const handler = (_event: Electron.IpcRendererEvent, batch: HistorySearchBatch) => callback(batch)
+    ipcRenderer.on('search:history-batch', handler)
+    return () => { ipcRenderer.removeListener('search:history-batch', handler) }
+  },
+
+  openSearchResult: (target: SearchOpenTarget) =>
+    ipcRenderer.invoke('search:open', target),
+
+  getSessionTimes: (sessionId: string) =>
+    ipcRenderer.invoke('session:times', sessionId),
+
+  resolveResume: (conversationId: string, exclude?: string[]) =>
+    ipcRenderer.invoke('claude:resolve-resume', conversationId, exclude),
 
   getDashboardState: () =>
     ipcRenderer.invoke('dashboard:get-state'),
